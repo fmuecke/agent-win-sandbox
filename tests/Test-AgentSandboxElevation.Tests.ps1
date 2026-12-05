@@ -49,7 +49,10 @@ function Start-Process {
     $info = [Diagnostics.ProcessStartInfo]::new($FilePath, $ArgumentList)
     $info.Environment['AGENT_SANDBOX_ELEVATION_TEST_CHILD'] = '1'
     $info.UseShellExecute = $false
+    # Closed input answers the pause prompt like a user pressing Enter.
+    $info.RedirectStandardInput = $true
     $process = [Diagnostics.Process]::Start($info)
+    $process.StandardInput.Close()
     $process.WaitForExit()
     return $process
 }
@@ -71,11 +74,12 @@ try {
         $fixture = Join-Path $fixtureRoot "setup space & ü ' $scriptName"
         $record = @'
 $PSBoundParameters | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'received.json')
+if ($plan.ChildThrows) { throw 'Simulated elevated failure.' }
 exit ([int]$plan.ChildExitCode)
 '@
         Set-Content -LiteralPath $fixture -Value ($prefix + $record) -Encoding utf8NoBOM
 
-        $cases = @('success', 'failure', 'child-cancel', 'start-error', 'already-elevated', 'missing-pwsh')
+        $cases = @('success', 'failure', 'child-cancel', 'child-throw', 'start-error', 'already-elevated', 'already-elevated-throw', 'missing-pwsh')
         if ($scriptName -eq 'Setup-AgentSandbox.ps1') { $cases += 'parameters', 'quoted-path', 'invalid-port' }
         foreach ($case in $cases) {
             foreach ($name in 'started.txt', 'received.json') {
@@ -83,9 +87,10 @@ exit ([int]$plan.ChildExitCode)
             }
             $childExit = switch ($case) { 'failure' { 37 } 'child-cancel' { 1223 } default { 0 } }
             @{
-                AlreadyElevated = $case -eq 'already-elevated'
+                AlreadyElevated = $case -like 'already-elevated*'
                 MissingPowerShell = $case -eq 'missing-pwsh'
                 StartError = $case -eq 'start-error'
+                ChildThrows = $case -like '*-throw'
                 ChildExitCode = $childExit
             } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $fixtureRoot 'plan.json')
             $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
@@ -110,19 +115,25 @@ exit ([int]$plan.ChildExitCode)
             }
             $result = Invoke-TestProcess -StartInfo $info
             $expectedExit = switch ($case) {
-                { $_ -in 'start-error', 'missing-pwsh', 'quoted-path', 'invalid-port' } { 1 }
+                { $_ -in 'start-error', 'missing-pwsh', 'quoted-path', 'invalid-port', 'child-throw', 'already-elevated-throw' } { 1 }
                 default { $childExit }
             }
             if ($result.ExitCode -ne $expectedExit) { throw "$scriptName $case : exit $($result.ExitCode), expected $expectedExit. $($result.Output)" }
-            $shouldStart = $case -notin 'already-elevated', 'missing-pwsh', 'quoted-path', 'invalid-port'
+            $shouldStart = $case -notin 'already-elevated', 'already-elevated-throw', 'missing-pwsh', 'quoted-path', 'invalid-port'
             if ((Test-Path -LiteralPath (Join-Path $fixtureRoot 'started.txt')) -ne $shouldStart) {
                 throw "$scriptName $case : wrong relaunch behavior."
             }
-            $shouldContinue = $case -in 'success', 'failure', 'child-cancel', 'already-elevated', 'parameters'
+            $shouldContinue = $case -in 'success', 'failure', 'child-cancel', 'child-throw', 'already-elevated', 'already-elevated-throw', 'parameters'
             $receivedPath = Join-Path $fixtureRoot 'received.json'
             if ((Test-Path -LiteralPath $receivedPath) -ne $shouldContinue) { throw "$scriptName $case : wrong continuation behavior." }
             if ($shouldContinue) {
                 $received = Get-Content -LiteralPath $receivedPath -Raw | ConvertFrom-Json -AsHashtable
+                # The relaunch adds only the hidden window switch.
+                $windowSwitch = if ($scriptName -eq 'Setup-AgentSandbox.ps1') { 'KeepWindowOpen' } else { 'PauseOnError' }
+                if ($shouldStart) {
+                    if ($received[$windowSwitch].IsPresent -ne $true) { throw "$scriptName $case : relaunch did not pass -$windowSwitch." }
+                    $received.Remove($windowSwitch)
+                }
                 if ($case -eq 'parameters') {
                     if ($received.Count -ne 3 -or $received.ConfigFile -cne (Join-Path $fixtureRoot "config space & ü ' [test].json") -or
                         $received.SandboxPath -cne "C:\space & ü ' \AgentSandbox\" -or $received.ProxyPort -ne 18080) {
@@ -131,9 +142,14 @@ exit ([int]$plan.ChildExitCode)
                 }
                 elseif ($received.Count -ne 0) { throw 'Omitted parameters were added during relaunch.' }
             }
-            if ($case -in 'success', 'failure', 'child-cancel', 'parameters') {
-                $status = switch ($case) { 'failure' { 'failed' } 'child-cancel' { 'cancelled' } default { 'successfully' } }
+            if ($case -in 'success', 'failure', 'child-cancel', 'child-throw', 'parameters') {
+                $status = switch ($case) { { $_ -in 'failure', 'child-throw' } { 'failed' } 'child-cancel' { 'cancelled' } default { 'successfully' } }
                 if ($result.Output -notmatch $status) { throw "$scriptName $case : missing result message. $($result.Output)" }
+            }
+            if ($case -like '*-throw') {
+                if ($result.Output -notmatch 'Simulated elevated failure') { throw "$scriptName $case : error message not shown. $($result.Output)" }
+                $paused = $result.Output -match 'Press Enter to close'
+                if ($paused -ne ($case -eq 'child-throw')) { throw "$scriptName $case : wrong pause behavior. $($result.Output)" }
             }
             Write-Output "PASS: $scriptName elevation $case"
         }

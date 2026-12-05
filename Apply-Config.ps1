@@ -27,11 +27,23 @@
 #>
 
 [CmdletBinding()]
-param()
+param(
+    [Parameter(DontShow)][switch]$PauseOnError # set by the elevation relaunch
+)
 
 $ErrorActionPreference = 'Stop'
 
 # --- Elevation ---------------------------------------------------------------
+# The relaunched elevated window closes on exit. Keep it open after an
+# unhandled error so the message can be read.
+trap {
+    if (-not $PauseOnError) { break }
+    Write-Host ($_ | Out-String) -ForegroundColor Red
+    Write-Host 'Configuration failed. Press Enter to close this window.' -ForegroundColor Red
+    $null = Read-Host
+    exit 1
+}
+
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -39,7 +51,7 @@ function Test-Administrator {
 }
 
 if (-not (Test-Administrator)) {
-    $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -PauseOnError"
     $powerShell = Join-Path $PSHOME 'pwsh.exe'
     if (-not (Test-Path -LiteralPath $powerShell -PathType Leaf)) {
         throw "PowerShell 7 executable not found at $powerShell."
@@ -54,7 +66,7 @@ if (-not (Test-Administrator)) {
         Write-Host 'Elevated configuration was cancelled (exit code 1223).' -ForegroundColor Yellow
     }
     else {
-        Write-Host "Elevated configuration failed (exit code $exitCode)." -ForegroundColor Red
+        Write-Host "Elevated configuration failed (exit code $exitCode). See the elevated window for details." -ForegroundColor Red
     }
     exit $exitCode
 }

@@ -38,12 +38,30 @@
 param(
     [string]$ConfigFile, # settings to merge over the installed configuration
     [string]$SandboxPath,
-    [ValidateRange(1, 65535)][int]$ProxyPort
+    [ValidateRange(1, 65535)][int]$ProxyPort,
+    [Parameter(DontShow)][switch]$KeepWindowOpen # set by the elevation relaunch
 )
 
 $ErrorActionPreference = 'Stop'
 
 # --- Elevation ---------------------------------------------------------------
+# The relaunched elevated window closes on exit. Keep it open so the final
+# instructions or the error can be read.
+function Wait-WindowClose {
+    param([Parameter(Mandatory)][string]$Message, [string]$Color = 'Cyan')
+
+    if (-not $KeepWindowOpen) { return }
+    Write-Host $Message -ForegroundColor $Color
+    $null = Read-Host
+}
+
+trap {
+    if (-not $KeepWindowOpen) { break }
+    Write-Host ($_ | Out-String) -ForegroundColor Red
+    Wait-WindowClose -Message 'Setup failed. Press Enter to close this window.' -Color Red
+    exit 1
+}
+
 function Test-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -51,7 +69,7 @@ function Test-Administrator {
 }
 
 if (-not (Test-Administrator)) {
-    $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -KeepWindowOpen"
     foreach ($name in 'ConfigFile', 'SandboxPath') {
         if (-not $PSBoundParameters.ContainsKey($name)) { continue }
         $value = [string]$PSBoundParameters[$name]
@@ -83,7 +101,7 @@ if (-not (Test-Administrator)) {
         Write-Host 'Elevated setup was cancelled (exit code 1223).' -ForegroundColor Yellow
     }
     else {
-        Write-Host "Elevated setup failed (exit code $exitCode)." -ForegroundColor Red
+        Write-Host "Elevated setup failed (exit code $exitCode). See the elevated window for details." -ForegroundColor Red
     }
     exit $exitCode
 }
@@ -496,6 +514,7 @@ if ((Test-Path $SandboxPath) -and -not $isInstalledWorkspace) {
     $answer = Read-Host "Sandbox workspace already exists. Use this existing shared folder? [Y/n]"
     if ($answer -match '^(n|no)$') {
         Write-Host 'Cancelled. Choose another workspace folder or review the existing workspace first.' -ForegroundColor Yellow
+        Wait-WindowClose -Message 'Press Enter to close this window.' -Color Yellow
         exit 1
     }
     Write-Host "  using existing shared workspace: $SandboxPath" -ForegroundColor Yellow
@@ -807,3 +826,4 @@ NOTE:
     can read it.
 
 "@
+Wait-WindowClose -Message 'Press Enter to close this window.'
