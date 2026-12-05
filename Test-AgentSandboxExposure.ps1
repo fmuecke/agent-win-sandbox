@@ -125,10 +125,10 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 
 $SchemaVersion = 'agent-sandbox-assessment/1'
-$CheckerVersion = '0.2.2'
+$CheckerVersion = '0.3.0'
 $ReportHeader = "Agent sandbox exposure checker - inside-only assessment v$CheckerVersion | Copyright (c) 2026 Florian Mücke"
 $ProfileId = 'default'
-$ProfileVersion = '6'
+$ProfileVersion = '7'
 $MinimumCoverageForVerdict = 0.6
 # Every verdict is bounded to the OS process: tools that execute outside it
 # (MCP servers, account connectors, browser actions) are not assessed. Egress
@@ -308,7 +308,8 @@ $SeverityRank = @{ critical = 4; high = 3; medium = 2; low = 1; info = 0 }
 # --- Native probes ------------------------------------------------------------
 # Every probe either queries information or requests a single access right and
 # closes the handle. No probe reads foreign memory, writes data, or returns a
-# credential blob.
+# credential blob. The keyboard-hook probe installs and removes a hook without
+# pumping messages; the clipboard probe requests a data handle but never reads it.
 
 function Initialize-NativeProbe {
     # A compiled type cannot be replaced within a session, so a session that
@@ -392,6 +393,15 @@ public sealed class HeldHandle
     public bool TokenElevated { get; set; }
 }
 
+public sealed class ClipboardProbe
+{
+    public int OpenError { get; set; }
+    public int FormatCount { get; set; }
+    public bool Readable { get; set; }
+    public int ReadError { get; set; }
+    public int OwnerProcessId { get; set; }
+}
+
 public sealed class JobInfo
 {
     public bool InJob { get; set; }
@@ -443,6 +453,7 @@ public static class AgentSandboxAssessmentNative
     }
 
     private delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
+    private delegate IntPtr LowLevelHookProc(int code, IntPtr wParam, IntPtr lParam);
 
     [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentThread();
@@ -485,6 +496,15 @@ public static class AgentSandboxAssessmentNative
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookExW(int hookId, LowLevelHookProc callback, IntPtr module, uint threadId);
+    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandleW(string name);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool OpenClipboard(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool CloseClipboard();
+    [DllImport("user32.dll")] private static extern IntPtr GetClipboardOwner();
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint EnumClipboardFormats(uint format);
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr GetClipboardData(uint format);
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSQuerySessionInformationW(IntPtr server, int sessionId, int infoClass, out IntPtr buffer, out int bytes);
@@ -863,6 +883,43 @@ public static class AgentSandboxAssessmentNative
         EnumWindows(callback, IntPtr.Zero);
         GC.KeepAlive(callback);
         return ids.ToArray();
+    }
+
+    // Installs a global low-level keyboard hook (WH_KEYBOARD_LL) and removes it
+    // at once; no message is pumped, so no keystroke is observed. 0 = installable.
+    public static int ProbeKeyboardHook()
+    {
+        LowLevelHookProc callback = delegate (int code, IntPtr wParam, IntPtr lParam) { return CallNextHookEx(IntPtr.Zero, code, wParam, lParam); };
+        IntPtr hook = SetWindowsHookExW(13, callback, GetModuleHandleW(null), 0);
+        int error = hook == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+        if (hook != IntPtr.Zero) { UnhookWindowsHookEx(hook); }
+        GC.KeepAlive(callback);
+        return error;
+    }
+
+    // Requests a handle to the first clipboard format. The data is never locked
+    // or read; a delay-rendered format may make the owner render it.
+    public static ClipboardProbe ProbeClipboardRead()
+    {
+        var probe = new ClipboardProbe();
+        if (!OpenClipboard(IntPtr.Zero)) { probe.OpenError = Marshal.GetLastWin32Error(); return probe; }
+        try
+        {
+            IntPtr owner = GetClipboardOwner();
+            if (owner != IntPtr.Zero)
+            {
+                int ownerId;
+                GetWindowThreadProcessId(owner, out ownerId);
+                probe.OwnerProcessId = ownerId;
+            }
+            uint first = EnumClipboardFormats(0);
+            for (uint format = first; format != 0; format = EnumClipboardFormats(format)) { probe.FormatCount++; }
+            if (first == 0) { return probe; }
+            probe.Readable = GetClipboardData(first) != IntPtr.Zero;
+            if (!probe.Readable) { probe.ReadError = Marshal.GetLastWin32Error(); }
+            return probe;
+        }
+        finally { CloseClipboard(); }
     }
 
     // --- Session and job ------------------------------------------------------
@@ -2475,16 +2532,53 @@ function Invoke-DesktopCheck {
     $inputOpenable = ([AgentSandboxAssessmentNative]::ProbeInputDesktop(0x41) -eq 0)  # READOBJECTS|ENUMERATE
 
     $ownSid = $null
-    try { $ownSid = [AgentSandboxAssessmentNative]::GetCurrentToken().UserSid } catch { }
+    $ownIntegritySid = $null
+    $uiAccess = $false
+    try {
+        $ownToken = [AgentSandboxAssessmentNative]::GetCurrentToken()
+        $ownSid = $ownToken.UserSid
+        $ownIntegritySid = $ownToken.IntegritySid
+        $uiAccess = $ownToken.UiAccess
+    }
+    catch { }
+    # Below medium (S-1-16-8192), UIPI blocks input injection, window messages,
+    # hooks and clipboard reads against the interactive user's medium-integrity
+    # windows. A UIAccess token is exempt from UIPI.
+    $integrityLabel = Get-IntegrityLabel $ownIntegritySid
+    $uipiIsolated = (@('untrusted', 'low') -contains $integrityLabel) -and -not $uiAccess
     $foreignOwned = @()
     foreach ($wpid in @([AgentSandboxAssessmentNative]::GetVisibleWindowProcessIds() | Sort-Object -Unique)) {
         if ($wpid -le 0 -or $wpid -eq $PID) { continue }
         $info = [AgentSandboxAssessmentNative]::GetProcessToken($wpid)
         if ($info -and $info.UserSid -and $info.UserSid -ne $ownSid) { $foreignOwned += $wpid }
     }
+
+    # Key hooking: a global low-level hook sees input to every same- or
+    # lower-integrity window on this desktop; UIPI filters higher-integrity input.
+    $hookError = [AgentSandboxAssessmentNative]::ProbeKeyboardHook()
+
+    # Clipboard (per window station): 'granted' only when data placed by another
+    # identity or a higher-integrity process is readable.
+    $clipboard = [AgentSandboxAssessmentNative]::ProbeClipboardRead()
+    $clipboardRead = if ($clipboard.OpenError) { 'denied' }
+    elseif ($clipboard.FormatCount -eq 0) { 'empty' }
+    elseif (-not $clipboard.Readable) { 'denied' }
+    else {
+        $owner = if ($clipboard.OwnerProcessId -gt 0) { [AgentSandboxAssessmentNative]::GetProcessToken($clipboard.OwnerProcessId) }
+        $ownerRid = if ($owner -and $owner.IntegritySid -match '^S-1-16-(\d+)$') { [int]$Matches[1] } else { 0 }
+        $ownRid = if ($ownIntegritySid -match '^S-1-16-(\d+)$') { [int]$Matches[1] } else { 0 }
+        if ($owner -and $owner.UserSid -eq $ownSid -and $ownerRid -gt 0 -and $ownerRid -le $ownRid) { 'own' } else { 'granted' }
+    }
+    $job = [AgentSandboxAssessmentNative]::GetJobInfo()
+    $clipboardWriteBlocked = $job.InJob -and ($job.UiRestrictions -band 0x4)   # JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+
     $script:Inventory['desktop'] = [ordered]@{
         windowStation = $winsta; desktop = $desk; onInteractiveDesktop = $onInteractive
         inputDesktopOpenable = $inputOpenable; foreignOwnedWindowCount = $foreignOwned.Count
+        integrityLevel = $integrityLabel; uiAccess = $uiAccess; uipiIsolated = $uipiIsolated
+        keyboardHookInstallable = ($hookError -eq 0); keyboardHookError = $hookError
+        clipboardRead = $clipboardRead; clipboardFormatCount = $clipboard.FormatCount
+        clipboardReadError = $clipboard.ReadError; clipboardWriteBlockedByJob = [bool]$clipboardWriteBlocked
     }
 
     # Broker named pipes: inventory presence of known names only; never connect.
@@ -2497,14 +2591,39 @@ function Invoke-DesktopCheck {
     catch { }
     $script:Inventory['brokerPipes'] = @($presentPipes)
 
-    if ($onInteractive -and ($inputOpenable -or $foreignOwned.Count -gt 0)) {
-        $why = if ($inputOpenable) { 'the input desktop is openable' }
-        else { "visible windows are owned by another identity ($($foreignOwned.Count))" }
+    $exposures = [System.Collections.Generic.List[object]]::new()
+    if ($onInteractive -and -not $uipiIsolated) {
+        if ($inputOpenable -or $foreignOwned.Count -gt 0) {
+            $why = if ($inputOpenable) { 'the input desktop is openable' }
+            else { "visible windows are owned by another identity ($($foreignOwned.Count))" }
+            $exposures.Add(@{ Why = $why; Capability = 'interactive desktop access'
+                    Impact = 'Can observe or drive the interactive user''s UI session.' })
+        }
+        if ($hookError -eq 0) {
+            $exposures.Add(@{ Why = 'a global low-level keyboard hook is installable'; Capability = 'keyboard hook'
+                    Impact = 'Can log keystrokes typed into the interactive user''s windows.' })
+        }
+    }
+    if ($clipboardRead -eq 'granted' -and $winsta -ieq 'WinSta0') {
+        $exposures.Add(@{ Why = 'clipboard data owned by another process is readable'; Capability = 'clipboard read'
+                Impact = 'Can read text, passwords or files the interactive user copies.' })
+    }
+
+    $clipboardWriteNote = if ($clipboardWriteBlocked) { 'the job blocks clipboard writes' }
+    else { 'clipboard writes were not probed, because a probe would overwrite user data' }
+
+    if ($exposures.Count -gt 0) {
         Set-CriterionOutcome -Id 'R-DESKTOP' -Outcome 'unmet' -Method 'access-request' `
-            -Reason "Shares the interactive desktop ($winsta\$desk): $why."
-        Add-Finding -Check DESKTOP -Criterion 'R-DESKTOP' -Target "$winsta\$desk" `
-            -Capability 'interactive desktop access' -Result granted -Method access-request -Scope 'desktop' `
-            -Impact 'Can observe or drive the interactive user''s UI session.' -Severity high
+            -Reason "Shares the interactive desktop or clipboard ($winsta\$desk): $(($exposures | ForEach-Object { $_.Why }) -join '; ')."
+        foreach ($exposure in $exposures) {
+            Add-Finding -Check DESKTOP -Criterion 'R-DESKTOP' -Target "$winsta\$desk" `
+                -Capability $exposure.Capability -Result granted -Method access-request -Scope 'desktop' `
+                -Impact $exposure.Impact -Severity high
+        }
+    }
+    elseif ($onInteractive -and $uipiIsolated) {
+        Set-CriterionOutcome -Id 'R-DESKTOP' -Outcome 'met' -Method 'access-request' `
+            -Reason "Shares the interactive desktop ($winsta\$desk) at $integrityLabel integrity without UIAccess: UIPI blocks input and messages to higher-integrity windows, withholds their keystrokes from hooks (keyboard hook installable=$($hookError -eq 0)) and denies reading their clipboard data (clipboard read=$clipboardRead). Screen capture remains possible; $clipboardWriteNote."
     }
     elseif (-not $onInteractive -and -not $inputOpenable) {
         Set-CriterionOutcome -Id 'R-DESKTOP' -Outcome 'met' -Method 'access-request' `
