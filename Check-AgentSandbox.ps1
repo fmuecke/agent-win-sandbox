@@ -442,6 +442,14 @@ if (-not (Test-Path $SandboxPath)) {
     Fail "Sandbox path does not exist: $SandboxPath"
 }
 else {
+    $installerSid = [string]$configTable['setup']['proxyOwnerSid']
+    $workspaceIssue = Get-AgentSandboxWorkspaceIssue -Path $SandboxPath -InstallerSid $installerSid -RequireProvisionedAcl
+    if ($workspaceIssue) {
+        Fail "Workspace root is not as provisioned: $workspaceIssue Remove Agent Sandbox, then run setup again."
+    }
+    else {
+        Pass "Workspace is a plain directory; '$UserName' cannot delete, rename or re-permission it."
+    }
     $acl = Get-Acl $SandboxPath
     $userAce = $acl.Access | Where-Object { (Get-IdentitySidValue -Identity $_.IdentityReference) -eq $u.SID.Value }
     if ($userAce | Where-Object { $_.FileSystemRights -match 'Modify|FullControl|Write' }) {

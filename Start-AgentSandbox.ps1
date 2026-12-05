@@ -215,8 +215,9 @@ if ([string]$config['setup']['appliedSettingsHash'] -ne (Get-AgentSandboxSetting
 $sandboxPath = $settings.workspace
 $proxyPort = [int]$settings.proxy.port
 $proxyOwnerSid = [string]$config['setup']['proxyOwnerSid']
-if (-not (Test-Path $sandboxPath)) {
-    Stop-LauncherError "Sandbox path $sandboxPath does not exist. Run Setup-AgentSandbox.ps1 again."
+$workspaceIssue = Get-AgentSandboxWorkspaceIssue -Path $sandboxPath -InstallerSid $proxyOwnerSid -RequireProvisionedAcl
+if ($workspaceIssue) {
+    Stop-LauncherError "Refusing to launch: $workspaceIssue Review the workspace, remove Agent Sandbox with Remove-AgentSandbox.ps1, then run Setup-AgentSandbox.ps1 again."
 }
 if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $proxyOwnerSid) {
     Stop-LauncherError 'This launcher must run as the account that installed the proxy. Run setup again from the intended launcher account.'

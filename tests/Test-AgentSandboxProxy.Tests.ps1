@@ -21,24 +21,6 @@ try {
     if (@(Get-ChildItem -LiteralPath $fixtureRoot).Count) { throw 'Generating JSON must not write a file.' }
     Write-Output 'PASS: inline JSON policy and no separate config file'
 
-    & {
-        $calls = [Collections.Generic.List[int]]::new()
-        function Invoke-AgentSandboxProxy {
-            param($Exe, $Operation, $ConfigJson)
-            if ($Operation -ne 'stop') { throw 'Expected stop.' }
-            $calls.Add(($ConfigJson | ConvertFrom-Json).port)
-            $global:LASTEXITCODE = 0
-        }
-        $runtimeConfig = Join-Path $fixtureRoot 'allowproxy.inline-18080.json'
-        Set-Content -LiteralPath $runtimeConfig -Value $json
-        Set-Content -LiteralPath "$runtimeConfig.pid" -Value '123 456 inline'
-        $settings.proxy.port = 19090
-        Stop-AgentSandboxProxy -Exe (Join-Path $fixtureRoot 'allowproxy.exe')
-        if (($calls -join ',') -ne '18080') { throw 'Stop must target the running port after settings change.' }
-        Remove-Item -LiteralPath $runtimeConfig, "$runtimeConfig.pid"
-        Write-Output 'PASS: stop finds the previous port independently of edited settings'
-    }
-
     if ($ProxyExecutable) {
         $exe = Join-Path $fixtureRoot 'allowproxy.exe'
         Copy-Item -LiteralPath $ProxyExecutable -Destination $exe
@@ -70,13 +52,16 @@ try {
             }
             finally { $client.Dispose() }
         }
-        finally { Stop-AgentSandboxProxy -Exe $exe }
-        if ((Test-Path -LiteralPath $runtimeConfig) -or (Test-Path -LiteralPath "$runtimeConfig.pid")) {
-            throw 'Stop left inline runtime configuration behind.'
-        }
+        finally { $stopped = Stop-AgentSandboxProxyProcess -Exe $exe }
+        if ($stopped -ne 1) { throw "Expected to end one proxy process, ended $stopped." }
         $null = Invoke-AgentSandboxProxy -Exe $exe -Operation status -ConfigJson $json
-        if ($LASTEXITCODE -ne 3) { throw 'Stopped proxy still reports running.' }
-        Write-Output 'PASS: release binary start/status/deny/stop, JSON quoting, and runtime cleanup'
+        if ($LASTEXITCODE -ne 3) { throw 'Ended proxy still reports running.' }
+        # The launcher's next start must replace the stale runtime files.
+        Invoke-AgentSandboxProxy -Exe $exe -Operation start -ConfigJson $json
+        if ($LASTEXITCODE -ne 0) { throw 'Start after an ended proxy failed.' }
+        Invoke-AgentSandboxProxy -Exe $exe -Operation stop -ConfigJson $json
+        if ($LASTEXITCODE -ne 0) { throw 'Stop failed.' }
+        Write-Output 'PASS: release binary start/status/deny, JSON quoting, ending the process, and restart'
     }
 }
 finally {

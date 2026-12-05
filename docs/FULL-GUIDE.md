@@ -38,7 +38,8 @@ Setup creates `AgentSandbox` when absent and:
   user-cannot-change-password; hides the user from the sign-in screen; leaves
   interactive logon enabled because the broker needs it.
 - Proposes `C:\AgentSandbox` as the complete workspace directory and grants
-  that user Modify access to the tree.
+  that user Modify access to its contents; see
+  [workspace protection](#workspace-protection).
 - Warns if your profile is readable by Users or Everyone.
 - Blocks sandbox-account outbound TCP/UDP except the configured loopback proxy
   port and labeled `directEndpoints` with
@@ -46,8 +47,8 @@ Setup creates `AgentSandbox` when absent and:
 - Installs [`allowproxy`](https://github.com/fmuecke/allowproxy) with
   inline JSON derived from `proxy.allowedHosts`. The launcher starts one proxy
   shared by all sessions.
-- Merges settings over the installed `config.json` on update; `Apply-Config.ps1`
-  applies edited settings without rerunning setup.
+- Installs fresh only: it stops if Agent Sandbox or the `AgentSandbox` account
+  exists. `Apply-Config.ps1` applies edited settings.
 - Installs both network executables in the private, admin-write
   `C:\Program Files\agent-win-sandbox` folder. Removal deletes that folder
   with the rest of the generated state; older shared Program Files copies remain.
@@ -56,6 +57,38 @@ Setup creates `AgentSandbox` when absent and:
   Users-RX permissions. After hash verification, `launch-as-admin` installs the
   broker and all four launch-as executables together under
   `C:\Program Files\launch-as` with component-owned protected permissions.
+
+### Workspace protection
+
+Setup replaces the workspace permissions. Only Administrators, SYSTEM, you, and
+`AgentSandbox` keep access, and nothing is inherited from the parent folder.
+`AgentSandbox` can modify everything inside the workspace, including files
+directly in it. It cannot delete, rename, or re-permission the workspace
+folder itself.
+
+If the workspace folder already exists, setup asks before it resets it. It
+then makes you the owner of every file and folder in it and replaces their
+permissions with the ones inherited from the workspace. Setup:
+
+- changes each entry through a handle to the entry itself, so links in the
+  workspace are reset but never followed;
+- holds each entry and the folders above it open, so no one can newly open
+  them to move them out of the workspace meanwhile;
+- leaves hard-linked files unchanged and lists them, because they share their
+  permissions with a file outside the workspace;
+- refuses a workspace that is a link, or lies under a link or a folder that
+  someone other than Administrators, SYSTEM, or you could replace;
+- refuses a workspace that someone else owns or may re-permission, because
+  a handle they already hold would keep that right after the reset;
+- refuses a workspace that contains the setup files or lies inside them,
+  because setup copies those files into Program Files after the reset.
+
+Programs that already have a file in the workspace open keep the access they
+were granted. Close other programs using the workspace before setup.
+
+Setup only runs on a machine without Agent Sandbox, so no elevated script
+touches the workspace while an `AgentSandbox` account exists. The launcher and
+checker refuse a workspace that has become a link or lost these permissions.
 
 Optional policy deployment writes
 `C:\Program Files\ClaudeCode\managed-settings.json`, makes it admin-write /
@@ -129,9 +162,9 @@ Run from an elevated PowerShell:
 ```
 
 Setup prompts for the workspace base (Enter accepts `C:\dev`), confirmation to
-reuse an existing workspace, and optional managed-settings deployment. It
+reset an existing workspace, and optional managed-settings deployment. It
 installs and enrolls the broker-managed account without displaying its password.
-Older installations must be fully removed with their matching
+Existing installations, including older versions, must be removed with
 `Remove-AgentSandbox.ps1` first; there is no automatic migration.
 
 Start the sandbox:
@@ -170,7 +203,17 @@ hidden-login registry value, and desktop shortcuts. It keeps the workspace—for
 `C:\AgentSandbox`—and its ACLs. Close all Agent Sandbox terminals first;
 removal stops before changing state when the `AgentSandbox` profile is still
 loaded. It removes the installed network executables and uninstalls `launch-as`
-when no other broker accounts remain.
+when no other broker accounts remain. It also cleans up after a setup that
+failed partway, and leaves alone a `launch-as` that such a setup never touched.
+
+Removal runs `launch-as-admin.exe` and `wfp-lock.exe` only if non-administrators
+cannot change them or their folders. It stops the proxy process without running
+it. The network lock is found by account name, so removal keeps the account
+until the lock is removed, and keeps the Program Files state and `launch-as`
+until the account is gone, so a later run can finish. If it cannot run
+`wfp-lock.exe` safely, or the file is missing after a lock may have been
+applied, it stops before any change. Then remove the lock with a trusted `wfp-lock.exe remove
+--user AgentSandbox` and run removal again with `-NetworkLockRemoved`.
 
 ## Broker-managed account
 

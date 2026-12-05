@@ -25,18 +25,20 @@
       (AgentSandbox); they are not configurable.
     - Settings (workspace, proxy port and allowed hosts, direct endpoints) are
       merged in this order, later wins: config\agent-sandbox.json defaults,
-      the installed config.json, -ConfigFile, then -SandboxPath/-ProxyPort.
+      -ConfigFile, then -SandboxPath/-ProxyPort.
       Objects merge by key; lists replace. Setup applies them with
       Apply-Config.ps1.
-    - Existing installations must be removed with their matching
-      Remove-AgentSandbox.ps1 first. There is no automatic migration.
-    - On a new installation without -SandboxPath or a workspace in
-      -ConfigFile, the workspace directory is prompted for interactively.
+    - Setup installs fresh only. It stops if Agent Sandbox or the AgentSandbox
+      account exists: remove it with Remove-AgentSandbox.ps1 first. An existing
+      workspace folder is kept, but setup resets its owner and permissions
+      after confirmation.
+    - Without -SandboxPath or a workspace in -ConfigFile, setup prompts for
+      the workspace directory.
 #>
 
 [CmdletBinding()]
 param(
-    [string]$ConfigFile, # settings to merge over the installed configuration
+    [string]$ConfigFile, # settings to merge over the defaults
     [string]$SandboxPath,
     [ValidateRange(1, 65535)][int]$ProxyPort,
     [Parameter(DontShow)][switch]$KeepWindowOpen # set by the elevation relaunch
@@ -137,12 +139,10 @@ $LaunchAsAdminExe = Join-Path $LaunchAsInstallRoot 'launch-as-admin.exe'
 $LaunchAsVersion = 'v1.5.0'
 $LaunchAsDownloadUri = "https://github.com/fmuecke/launch-as/releases/download/$LaunchAsVersion/launch-as-$LaunchAsVersion-win64.zip"
 $LaunchAsSha256 = 'F8FF36BF5CC045FB3A2FC41A6E94C5AC53602A0A697067CE35110CC2B919DF32'
-$SupportedLaunchAsVersions = @('v1.0.0-preview', 'v1.1.0-preview', 'v1.1.0', 'v1.2.0-preview', 'v1.3.0', 'v1.5.0')
 $WfpLockVersion = 'v0.10.0'
 $WfpLockUri = "https://github.com/fmuecke/wfp-lock/releases/download/$WfpLockVersion/wfp-lock-$WfpLockVersion-win64.zip"
 $WfpLockSha256 = 'B4A4E52FB92DDF6CE4E1AA97F713438388DCA0BA213C6077BE4DEB273BB207E8'
-$ToolsRoot = $InstallRoot
-$WfpLockExe = Join-Path $ToolsRoot 'wfp-lock.exe'
+$WfpLockExe = Join-Path $InstallRoot 'wfp-lock.exe'
 $AllowProxyVersion = 'v0.4.0'
 $AllowProxyUri = "https://github.com/fmuecke/allowproxy/releases/download/$AllowProxyVersion/allowproxy-$AllowProxyVersion.zip"
 $AllowProxySha256 = 'CA812875647E73912D8EB0DFC72DCC718BC373D6C2CB72911C487AC668CE529C'
@@ -154,7 +154,6 @@ $ShortcutPath = Join-Path (Join-Path $env:PUBLIC 'Desktop') 'Agent Sandbox.lnk'
 $PwshExe = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
 $BuiltinAdministratorsSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $BuiltinUsersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
-$LocalSystemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $EveryoneSid = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
 $AuthenticatedUsersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-11')
 $BroadReadSidValues = @($BuiltinUsersSid.Value, $EveryoneSid.Value, $AuthenticatedUsersSid.Value)
@@ -168,13 +167,309 @@ function Set-AdminOwner {
     icacls $Path /setowner '*S-1-5-32-544' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Could not set Administrators as owner of $Path." }
 }
-function Get-IcaclsSidAce {
-    param(
-        [Security.Principal.SecurityIdentifier]$Sid,
-        [string]$Rights
-    )
+# Replaces all explicit ACEs.
+function Set-AdminWriteAcl {
+    param([string]$Path, [string]$UsersRights, [switch]$Container)
 
-    return "*$($Sid.Value):$Rights"
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to protect linked path: $Path"
+    }
+    $inherit = if ($Container) { '(OI)(CI)' } else { '' }
+    icacls $Path /reset | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not reset permissions on $Path." }
+    icacls $Path /inheritance:r /grant:r "*S-1-5-32-544:${inherit}F" "*S-1-5-18:${inherit}F" "*S-1-5-32-545:${inherit}$UsersRights" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not protect $Path." }
+    Set-AdminOwner -Path $Path
+}
+# Creates $Path, or reuses it only if no one but administrators could change it
+# or its entries. Handles opened under a looser ACL keep their access after a
+# reset, so such a directory must be deleted and created fresh. -KeepAcl leaves
+# the ACL of a shared directory as it is.
+function Protect-AdminDirectory {
+    param([string]$Path, [switch]$KeepAcl)
+
+    if (Test-Path -LiteralPath $Path) {
+        $issue = Get-AgentSandboxAdminItemIssue -Path $Path
+        if ($issue) {
+            throw "Refusing to reuse ${Path}: $issue Open handles may keep that access. Delete the folder (Remove-AgentSandbox.ps1 removes the sandbox's own folders), then run setup again."
+        }
+    }
+    else {
+        New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    }
+    if (-not $KeepAcl) { Set-AdminWriteAcl -Path $Path -UsersRights 'RX' -Container }
+}
+# Resets the owner and DACL of the workspace and everything below it, top-down.
+# Each entry is opened relative to its parent's handle and changed through its
+# own handle, never through a link: a link is reset itself but not followed.
+# Every handle reads data and omits FILE_SHARE_DELETE, so no one can open the
+# entry or a folder above it to rename or delete it meanwhile. Handles opened
+# before setup keep their access, here as after any reset. Backup and restore
+# privileges reach entries whose DACL shuts out administrators.
+$WorkspaceAclSource = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class AgentSandboxWorkspaceAcl
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct AttributeTagInfo { public uint Attributes; public uint ReparseTag; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct StandardInfo { public long AllocationSize; public long EndOfFile; public uint NumberOfLinks; public byte DeletePending; public byte Directory; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct UnicodeString { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ObjectAttributes
+    {
+        public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes;
+        public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoStatusBlock { public IntPtr Status; public IntPtr Information; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out AttributeTagInfo info, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out StandardInfo info, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, byte[] buffer, uint size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint length, uint flags);
+    [DllImport("ntdll.dll")]
+    static extern int NtCreateFile(out SafeFileHandle handle, uint access, ref ObjectAttributes attributes, out IoStatusBlock status,
+        IntPtr allocationSize, uint fileAttributes, uint share, uint disposition, uint options, IntPtr eaBuffer, uint eaLength);
+    [DllImport("ntdll.dll")]
+    static extern int NtSetSecurityObject(SafeFileHandle handle, uint info, byte[] descriptor);
+    [DllImport("ntdll.dll")]
+    static extern int RtlAdjustPrivilege(int privilege, [MarshalAs(UnmanagedType.U1)] bool enable,
+        [MarshalAs(UnmanagedType.U1)] bool currentThread, [MarshalAs(UnmanagedType.U1)] out bool wasEnabled);
+    [DllImport("ntdll.dll")]
+    static extern int RtlNtStatusToDosError(int status);
+
+    // READ_DATA (LIST_DIRECTORY on folders) | READ_ATTRIBUTES | READ_CONTROL |
+    // WRITE_DAC | WRITE_OWNER | SYNCHRONIZE. Windows enforces the share mode only
+    // for handles with data access, so READ_DATA is what pins the entry.
+    const uint Access = 0x1 | 0x80 | 0x20000 | 0x40000 | 0x80000 | 0x100000;
+    const uint Share = 0x1 | 0x2;    // read | write, no delete
+    const uint SynchronousIo = 0x20, BackupIntent = 0x4000, OpenReparsePoint = 0x200000;
+    const uint ReparsePointAttribute = 0x400, DirectoryAttribute = 0x10;
+    const int StatusDeletePending = unchecked((int)0xC0000056);
+
+    static void Check(int status, string what)
+    {
+        if (status < 0) { throw new Win32Exception(RtlNtStatusToDosError(status), what); }
+    }
+
+    static int OpenChild(SafeFileHandle directory, string name, out SafeFileHandle child)
+    {
+        IntPtr nameBuffer = Marshal.StringToHGlobalUni(name);
+        IntPtr namePointer = IntPtr.Zero;
+        bool referenced = false;
+        try
+        {
+            directory.DangerousAddRef(ref referenced);
+            UnicodeString unicodeName = new UnicodeString {
+                Length = (ushort)(name.Length * 2), MaximumLength = (ushort)(name.Length * 2), Buffer = nameBuffer };
+            namePointer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+            Marshal.StructureToPtr(unicodeName, namePointer, false);
+            ObjectAttributes attributes = new ObjectAttributes {
+                Length = Marshal.SizeOf(typeof(ObjectAttributes)), RootDirectory = directory.DangerousGetHandle(),
+                ObjectName = namePointer, Attributes = 0x40 /* OBJ_CASE_INSENSITIVE */ };
+            IoStatusBlock status;
+            return NtCreateFile(out child, Access, ref attributes, out status, IntPtr.Zero, 0, Share,
+                1 /* FILE_OPEN */, SynchronousIo | BackupIntent | OpenReparsePoint, IntPtr.Zero, 0);
+        }
+        finally
+        {
+            if (referenced) { directory.DangerousRelease(); }
+            Marshal.FreeHGlobal(nameBuffer);
+            if (namePointer != IntPtr.Zero) { Marshal.FreeHGlobal(namePointer); }
+        }
+    }
+
+    static uint GetAttributes(SafeFileHandle handle)
+    {
+        AttributeTagInfo info;
+        if (!GetFileInformationByHandleEx(handle, 9 /* FileAttributeTagInfo */, out info, (uint)Marshal.SizeOf(typeof(AttributeTagInfo)))) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return info.Attributes;
+    }
+
+    static uint GetLinkCount(SafeFileHandle handle)
+    {
+        StandardInfo info;
+        if (!GetFileInformationByHandleEx(handle, 1 /* FileStandardInfo */, out info, (uint)Marshal.SizeOf(typeof(StandardInfo)))) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return info.NumberOfLinks;
+    }
+
+    static List<string> ListNames(SafeFileHandle directory, string path)
+    {
+        List<string> names = new List<string>();
+        byte[] buffer = new byte[65536];
+        // FILE_FULL_DIR_INFO: NextEntryOffset at 0, FileNameLength at 60, FileName at 68.
+        while (GetFileInformationByHandleEx(directory, 14 /* FileFullDirectoryInfo */, buffer, (uint)buffer.Length))
+        {
+            for (int offset = 0; ; )
+            {
+                string name = Encoding.Unicode.GetString(buffer, offset + 68, BitConverter.ToInt32(buffer, offset + 60));
+                if (name != "." && name != "..") { names.Add(name); }
+                int next = BitConverter.ToInt32(buffer, offset);
+                if (next == 0) { break; }
+                offset += next;
+            }
+        }
+        int error = Marshal.GetLastWin32Error();
+        if (error != 18 /* ERROR_NO_MORE_FILES */) { throw new Win32Exception(error, "Could not list " + path); }
+        return names;
+    }
+
+    // Writes the descriptor as given. Windows drops the DACL's auto-inherited
+    // flag, which only its own propagation sets; the ACEs stay marked inherited,
+    // so later changes to the root still propagate to them.
+    static void SetSecurity(SafeFileHandle handle, byte[] descriptor, string path)
+    {
+        Check(NtSetSecurityObject(handle, 0x1 | 0x4 /* OWNER | DACL */, descriptor), "Could not set permissions on " + path);
+    }
+
+    static void ResetChildren(SafeFileHandle directory, string path, byte[] folder, byte[] file, List<string> skipped)
+    {
+        foreach (string name in ListNames(directory, path))
+        {
+            string childPath = path + "\\" + name;
+            SafeFileHandle child;
+            int status = OpenChild(directory, name, out child);
+            if (status == StatusDeletePending) { skipped.Add(childPath + " (being deleted)"); continue; }
+            Check(status, "Could not open " + childPath);
+            using (child)
+            {
+                uint attributes = GetAttributes(child);
+                bool isFolder = (attributes & DirectoryAttribute) != 0;
+                // Hard links share one security descriptor with names outside the workspace.
+                // A name added after this check reaches only a file that had no name
+                // outside the workspace, which anyone able to add it can also link later.
+                if (!isFolder && GetLinkCount(child) > 1) { skipped.Add(childPath + " (hard-linked)"); continue; }
+                SetSecurity(child, isFolder ? folder : file, childPath);
+                if (isFolder && (attributes & ReparsePointAttribute) == 0) { ResetChildren(child, childPath, folder, file, skipped); }
+            }
+        }
+    }
+
+    static string GetFinalPath(SafeFileHandle handle, string path)
+    {
+        if (handle.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not open " + path); }
+        StringBuilder finalPath = new StringBuilder(32768);
+        uint length = GetFinalPathNameByHandleW(handle, finalPath, (uint)finalPath.Capacity, 0);
+        if (length == 0 || length >= finalPath.Capacity) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        string resolved = finalPath.ToString();
+        if (resolved.StartsWith(@"\\?\UNC\")) { return @"\\" + resolved.Substring(8); }
+        return resolved.StartsWith(@"\\?\") ? resolved.Substring(4) : resolved;
+    }
+
+    // Returns the real path of an existing item after following every link.
+    public static string GetFinalPath(string path)
+    {
+        using (SafeFileHandle handle = CreateFileW(path, 0x80 /* READ_ATTRIBUTES */, 0x7 /* share all */, IntPtr.Zero, 3 /* OPEN_EXISTING */, 0x02000000 /* BACKUP_SEMANTICS */, IntPtr.Zero))
+        {
+            return GetFinalPath(handle, path);
+        }
+    }
+
+    // Returns the entries left unchanged, each with the reason.
+    public static List<string> Reset(string path, byte[] root, byte[] folder, byte[] file)
+    {
+        bool backupWasEnabled, restoreWasEnabled, ignored;
+        Check(RtlAdjustPrivilege(17 /* SeBackupPrivilege */, true, false, out backupWasEnabled), "Could not enable SeBackupPrivilege");
+        try
+        {
+            Check(RtlAdjustPrivilege(18 /* SeRestorePrivilege */, true, false, out restoreWasEnabled), "Could not enable SeRestorePrivilege");
+            try
+            {
+                const uint flags = 0x02000000 | 0x00200000;    // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                using (SafeFileHandle handle = CreateFileW(path, Access, Share, IntPtr.Zero, 3 /* OPEN_EXISTING */, flags, IntPtr.Zero))
+                {
+                    string resolved = GetFinalPath(handle, path);
+                    uint attributes = GetAttributes(handle);
+                    if ((attributes & ReparsePointAttribute) != 0) { throw new InvalidOperationException("Refusing to change permissions on a linked workspace: " + path); }
+                    if ((attributes & DirectoryAttribute) == 0) { throw new InvalidOperationException("Workspace is not a directory: " + path); }
+                    if (!string.Equals(resolved, path, StringComparison.OrdinalIgnoreCase)) {
+                        throw new InvalidOperationException("Refusing to change permissions: workspace " + path + " resolves to " + resolved + " through a link.");
+                    }
+                    List<string> skipped = new List<string>();
+                    SetSecurity(handle, root, path);
+                    ResetChildren(handle, path, folder, file, skipped);
+                    return skipped;
+                }
+            }
+            finally
+            {
+                if (!restoreWasEnabled) { RtlAdjustPrivilege(18, false, false, out ignored); }
+            }
+        }
+        finally
+        {
+            if (!backupWasEnabled) { RtlAdjustPrivilege(17, false, false, out ignored); }
+        }
+    }
+}
+'@
+function Add-WorkspaceAclType {
+    if (-not ('AgentSandboxWorkspaceAcl' -as [type])) { Add-Type -TypeDefinition $WorkspaceAclSource }
+}
+# Setup copies its own files into Program Files after it lets AgentSandbox
+# change the workspace, so neither may contain the other. Links are followed;
+# a workspace that does not exist yet is resolved through its nearest existing
+# parent. Returns why they overlap, or $null.
+function Get-InstallerSourceOverlap {
+    param([string]$Workspace, [string]$Source)
+
+    Add-WorkspaceAclType
+    $existing = [IO.Path]::GetFullPath($Workspace).TrimEnd('\')
+    $missing = ''
+    while ($existing -and -not (Test-Path -LiteralPath $existing)) {
+        $missing = '\' + (Split-Path -Path $existing -Leaf) + $missing
+        $existing = Split-Path -Path $existing -Parent
+    }
+    if (-not $existing) { return $null }
+    $workspacePath = [AgentSandboxWorkspaceAcl]::GetFinalPath($existing).TrimEnd('\') + $missing
+    $sourcePath = [AgentSandboxWorkspaceAcl]::GetFinalPath($Source).TrimEnd('\')
+    if ("$sourcePath\".StartsWith("$workspacePath\", [StringComparison]::OrdinalIgnoreCase) -or
+        "$workspacePath\".StartsWith("$sourcePath\", [StringComparison]::OrdinalIgnoreCase)) {
+        return "Setup runs from $sourcePath, which overlaps the workspace $workspacePath."
+    }
+    return $null
+}
+function ConvertTo-SecurityDescriptorBytes {
+    param([string]$Sddl)
+
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($Sddl)
+    $bytes = [byte[]]::new($descriptor.BinaryLength)
+    $descriptor.GetBinaryForm($bytes, 0)
+    return , $bytes
+}
+# The calling user owns everything. Root: AgentSandbox may add and remove
+# entries but not delete, rename, relink or re-permission it. Contents: Modify
+# for AgentSandbox and the calling user, inherited from the root. Returns the
+# entries left unchanged, each with the reason.
+function Reset-WorkspaceAcl {
+    param([string]$Path, [string]$CallingUserSid, [string]$SandboxSid)
+
+    Add-WorkspaceAclType
+    $modify = '0x1301bf'
+    $rootModify = '0x1201bf'    # Modify without DELETE, which would allow a rename
+    $owner = "O:$CallingUserSid"
+    $root = ConvertTo-SecurityDescriptorBytes "${owner}D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;$modify;;;$CallingUserSid)(A;;$rootModify;;;$SandboxSid)(A;OICIIO;$modify;;;$SandboxSid)"
+    $folder = ConvertTo-SecurityDescriptorBytes "${owner}D:AI(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;$modify;;;$CallingUserSid)(A;OICIID;$modify;;;$SandboxSid)"
+    $file = ConvertTo-SecurityDescriptorBytes "${owner}D:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;$modify;;;$CallingUserSid)(A;ID;$modify;;;$SandboxSid)"
+    return [AgentSandboxWorkspaceAcl]::Reset([IO.Path]::GetFullPath($Path).TrimEnd('\'), $root, $folder, $file)
 }
 function Get-IdentitySidValue {
     param([Security.Principal.IdentityReference]$Identity)
@@ -251,16 +546,9 @@ function Install-ClaudeManagedSettings {
         throw "Generated managed settings JSON is invalid: $($_.Exception.Message)"
     }
 
-    $destinationDir = Split-Path $Destination -Parent
-    if (-not (Test-Path $destinationDir)) {
-        New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
-    }
-
-    Set-Content -Path $Destination -Value $settingsText -Encoding UTF8
-    icacls $Destination /inheritance:r /grant `
-    (Get-IcaclsSidAce -Sid $BuiltinAdministratorsSid -Rights 'F') `
-    (Get-IcaclsSidAce -Sid $LocalSystemSid -Rights 'F') `
-    (Get-IcaclsSidAce -Sid $BuiltinUsersSid -Rights 'R') | Out-Null
+    # The Claude Code policy folder is shared; validate it but change only our file.
+    Protect-AdminDirectory -Path (Split-Path $Destination -Parent) -KeepAcl
+    Install-AgentSandboxProtectedFile -Destination $Destination -Content $settingsText -UsersRights 'R'
     Write-Host "  wrote $Destination" -ForegroundColor Green
     Write-Host "  substituted `$SANDBOXDIR with $agentSandboxPath" -ForegroundColor Green
     Write-Host '  locked policy file: Administrators/SYSTEM full, Users read' -ForegroundColor Green
@@ -295,6 +583,11 @@ function Install-LaunchAs {
             $releaseFiles[$name] = $matches[0]
         }
 
+        # Removal may uninstall launch-as only if setup installed it where none was.
+        if (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'launch-as-admin.exe'))) {
+            $config.setup.installedLaunchAs = $true
+            Install-AgentSandboxProtectedFile -Destination $InstalledConfigFile -Content ($config | ConvertTo-Json -Depth 10) -UsersRights 'RX'
+        }
         & $releaseFiles['launch-as-admin.exe'].FullName install
         if ($LASTEXITCODE -ne 0) {
             throw "launch-as broker installation failed with exit code $LASTEXITCODE."
@@ -328,12 +621,14 @@ function Install-LaunchAs {
         }
     }
 }
+# Downloads a hash-pinned release and publishes $Name.exe to $Destination, which
+# must be in an admin-only directory.
 function Install-PinnedExecutable {
     param(
         [string]$Name,
         [string]$DownloadUri,
         [string]$ExpectedSha256,
-        [string]$InstallRoot
+        [string]$Destination
     )
 
     $tempRoot = Join-Path $env:TEMP ("agent-win-sandbox-$Name-" + [guid]::NewGuid().ToString('N'))
@@ -351,28 +646,8 @@ function Install-PinnedExecutable {
         if ($matches.Count -ne 1) {
             throw "Expected exactly one $Name.exe in the release archive; found $($matches.Count)."
         }
-        New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
-        if ((Get-Item -LiteralPath $InstallRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to install into linked tools directory: $InstallRoot"
-        }
-        icacls $InstallRoot /reset | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Could not reset permissions on $InstallRoot." }
-        $adminAce = Get-IcaclsSidAce -Sid $BuiltinAdministratorsSid -Rights '(OI)(CI)F'
-        $systemAce = Get-IcaclsSidAce -Sid $LocalSystemSid -Rights '(OI)(CI)F'
-        $usersAce = Get-IcaclsSidAce -Sid $BuiltinUsersSid -Rights '(OI)(CI)RX'
-        icacls $InstallRoot /inheritance:r /grant:r $adminAce $systemAce $usersAce | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Could not protect $InstallRoot." }
-        Set-AdminOwner -Path $InstallRoot
-        $executablePath = Join-Path $InstallRoot "$Name.exe"
-        if ((Test-Path -LiteralPath $executablePath) -and
-            ((Get-Item -LiteralPath $executablePath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Refusing to replace linked executable: $executablePath"
-        }
-        Copy-Item -LiteralPath $matches[0].FullName -Destination $executablePath -Force
-        icacls (Join-Path $InstallRoot "$Name.exe") /reset | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Could not protect $Name.exe." }
-        Set-AdminOwner -Path (Join-Path $InstallRoot "$Name.exe")
-        Write-Host "  installed hash-verified $Name at $InstallRoot" -ForegroundColor Green
+        Install-AgentSandboxProtectedFile -Destination $Destination -Source $matches[0].FullName -UsersRights 'RX'
+        Write-Host "  installed hash-verified $Name at $Destination" -ForegroundColor Green
     }
     finally {
         if (Test-Path -LiteralPath $tempRoot) {
@@ -380,26 +655,12 @@ function Install-PinnedExecutable {
         }
     }
 }
-function Test-ExistingSandboxProxyListener {
-    param([object]$Listener)
-
-    $process = Get-Process -Id $Listener.OwningProcess -ErrorAction SilentlyContinue
-    if (-not $process -or $process.Path -ne $AllowProxyExe) {
-        return $false
-    }
-    $runtimeConfig = Join-Path $AllowProxyStateRoot "allowproxy.inline-$($Listener.LocalPort).json"
-    if (-not (Test-Path -LiteralPath $runtimeConfig -PathType Leaf)) { return $false }
-    $output = @(& $process.Path status -config $runtimeConfig 2>&1)
-    return ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match
-        "running \(pid $($Listener.OwningProcess)\) on 127\.0\.0\.1:$($Listener.LocalPort)(?!\d)")
-}
 function Resolve-ProxyPort {
     param([int]$Port)
 
     while ($true) {
-        $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop |
+        $conflicts = @(Get-NetTCPConnection -State Listen -ErrorAction Stop |
             Where-Object { $_.LocalPort -eq $Port })
-        $conflicts = @($listeners | Where-Object { -not (Test-ExistingSandboxProxyListener -Listener $_) })
         if ($conflicts.Count -eq 0) { return $Port }
 
         Write-Warning "TCP port $Port is already in use by another process (PID: $(($conflicts.OwningProcess | Sort-Object -Unique) -join ', '))."
@@ -416,43 +677,16 @@ function Resolve-ProxyPort {
         $Port = $replacementPort
     }
 }
-# Returns the installed settings, or $null on a new installation.
-function Get-InstalledSettings {
-    if (-not (Test-Path -LiteralPath $InstalledConfigFile -PathType Leaf)) {
-        return $null
-    }
-
-    try {
-        $installedConfig = Read-AgentSandboxConfig -Path $InstalledConfigFile
-    }
-    catch {
-        throw "An unreadable Agent Sandbox installation was found under $InstallRoot. Uninstall it with Remove-AgentSandbox.ps1, then run setup again."
-    }
-    if (-not $installedConfig.Contains('proxy') -or $installedConfig['setup'] -isnot [Collections.IDictionary]) {
-        throw "The installed Agent Sandbox predates the shared configuration. Uninstall it with Remove-AgentSandbox.ps1, then run setup again."
-    }
-    $installedVersion = [string]$installedConfig['setup']['launchAsVersion']
-    if ($installedVersion -notin $SupportedLaunchAsVersions) {
-        throw "Agent Sandbox uses launch-as '$installedVersion'. launch-as $LaunchAsVersion cannot share the AgentSandbox account with earlier versions. Uninstall the earlier Agent Sandbox version first, then run setup again."
-    }
-    return Get-AgentSandboxSettings -Config $installedConfig
-}
-
 function Resolve-Settings {
-    param([Collections.IDictionary]$InstalledSettings)
-
     $settings = Read-AgentSandboxConfig -Path $SettingsDefaultsSource
-    if ($InstalledSettings) {
-        $settings = Merge-AgentSandboxSettings -Base $settings -Override $InstalledSettings
-    }
-    $workspaceGiven = [bool]$InstalledSettings
+    $workspaceGiven = $false
     if ($ConfigFile) {
         $override = Read-AgentSandboxConfig -Path $ConfigFile
         if ($override.Contains('setup')) {
             throw "-ConfigFile must not contain the generated 'setup' section: $ConfigFile"
         }
         $settings = Merge-AgentSandboxSettings -Base $settings -Override $override
-        $workspaceGiven = $workspaceGiven -or $override.Contains('workspace')
+        $workspaceGiven = $override.Contains('workspace')
     }
     if ($SandboxPath) {
         $settings.workspace = $SandboxPath
@@ -482,13 +716,9 @@ $pwshVersion = & $PwshExe -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion
 if ($LASTEXITCODE -ne 0) {
     throw "PowerShell 7 at $PwshExe could not be started."
 }
-$installedSettings = Get-InstalledSettings
-$existingSandboxUser = Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue
-if ($existingSandboxUser) {
-    $existingProfile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$($existingSandboxUser.SID.Value)'" -ErrorAction Stop
-    if ($existingProfile -and $existingProfile.Loaded) {
-        throw "Close all '$UserName' sessions before updating the broker or network policy."
-    }
+# Setup installs fresh only. It never reuses or updates an existing installation.
+if ((Test-Path -LiteralPath $InstallRoot) -or (Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue)) {
+    throw "Agent Sandbox is already installed ($InstallRoot or the '$UserName' account exists). Remove it with Remove-AgentSandbox.ps1, then run setup again."
 }
 
 $callingUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name  # DOMAIN\user
@@ -501,7 +731,7 @@ Write-Step "Protecting profile: $callingProfile"
 # --- 0b. Resolve and validate settings ----------------------------------------
 # Validate settings and resolve port conflicts before changing accounts, files,
 # or network policy.
-$settings = Resolve-Settings -InstalledSettings $installedSettings
+$settings = Resolve-Settings
 Show-SettingsWarnings -Settings $settings
 $settings.proxy.port = Resolve-ProxyPort -Port $settings.proxy.port
 $null = Test-AgentSandboxSettings -Settings $settings
@@ -509,10 +739,16 @@ $SandboxPath = $settings.workspace
 $ProxyPort = $settings.proxy.port
 Write-Step "Proxy port: $ProxyPort"
 Write-Step "Sandbox workspace: $SandboxPath"
-$isInstalledWorkspace = $installedSettings -and $installedSettings.workspace -eq $SandboxPath
-if ((Test-Path $SandboxPath) -and -not $isInstalledWorkspace) {
-    $answer = Read-Host "Sandbox workspace already exists. Use this existing shared folder? [Y/n]"
-    if ($answer -match '^(n|no)$') {
+# A previous AgentSandbox account could have replaced the workspace with a link.
+$workspaceIssue = Get-AgentSandboxWorkspaceIssue -Path $SandboxPath -InstallerSid $callingUserSid -AllowMissing
+if (-not $workspaceIssue) { $workspaceIssue = Get-InstallerSourceOverlap -Workspace $SandboxPath -Source $PSScriptRoot }
+if ($workspaceIssue) {
+    throw "Refusing to use the sandbox workspace: $workspaceIssue Review or move it, then run setup again."
+}
+if (Test-Path -LiteralPath $SandboxPath) {
+    Write-Warning "Setup makes you the owner of everything in $SandboxPath and replaces all its permissions: only Administrators, SYSTEM, you, and AgentSandbox keep access."
+    $answer = Read-Host 'Sandbox workspace already exists. Reset its permissions and use it? [y/N]'
+    if ($answer -notmatch '^(y|yes)$') {
         Write-Host 'Cancelled. Choose another workspace folder or review the existing workspace first.' -ForegroundColor Yellow
         Wait-WindowClose -Message 'Press Enter to close this window.' -Color Yellow
         exit 1
@@ -520,11 +756,32 @@ if ((Test-Path $SandboxPath) -and -not $isInstalledWorkspace) {
     Write-Host "  using existing shared workspace: $SandboxPath" -ForegroundColor Yellow
 }
 
-# --- 1. Install and enroll the broker-managed user ---------------------------
-Write-Step "Installing launch-as $LaunchAsVersion and creating '$UserName'"
-if (-not (Test-Path $InstallRoot)) {
-    New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
+# --- 1. Write configuration ---------------------------------------------------
+# config.json is the single source of truth for settings. It comes first, so
+# Remove-AgentSandbox.ps1 recognizes the installation if a later step fails.
+Write-Step "Writing sandbox configuration to Program Files"
+Protect-AdminDirectory -Path $InstallRoot
+$config = Merge-AgentSandboxSettings -Base $settings -Override @{
+    setup = [ordered]@{
+        version              = $Version
+        createdAtUtc         = (Get-Date).ToUniversalTime().ToString('o')
+        userName             = $UserName
+        installedByUser      = $callingUser
+        launchAsVersion      = $LaunchAsVersion
+        wfpLockVersion       = $WfpLockVersion
+        allowProxyVersion    = $AllowProxyVersion
+        proxyOwnerSid        = $callingUserSid
+        provisionedWorkspace = $SandboxPath
+        # Set before the action they record, so removal knows what to undo.
+        installedLaunchAs    = $false
+        networkLockApplied   = $false
+    }
 }
+Install-AgentSandboxProtectedFile -Destination $InstalledConfigFile -Content ($config | ConvertTo-Json -Depth 10) -UsersRights 'RX'
+Write-Host "  wrote $InstalledConfigFile" -ForegroundColor Green
+
+# --- 1a. Install and enroll the broker-managed user --------------------------
+Write-Step "Installing launch-as $LaunchAsVersion and creating '$UserName'"
 Install-LaunchAs -InstallRoot $LaunchAsInstallRoot `
     -DownloadUri $LaunchAsDownloadUri -ExpectedSha256 $LaunchAsSha256
 
@@ -607,80 +864,47 @@ Write-Host "  hidden from the login screen" -ForegroundColor Green
 
 # --- 1c. Protected proxy and account-scoped network lock --------------------
 Write-Step "Installing network proxy $AllowProxyVersion and wfp-lock $WfpLockVersion"
-New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
-if ((Get-Item -LiteralPath $InstallRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-    throw "Refusing to install into linked Program Files directory: $InstallRoot"
-}
-icacls $InstallRoot /reset | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Could not reset permissions on $InstallRoot." }
-$adminRootAce = Get-IcaclsSidAce -Sid $BuiltinAdministratorsSid -Rights '(OI)(CI)F'
-$systemRootAce = Get-IcaclsSidAce -Sid $LocalSystemSid -Rights '(OI)(CI)F'
-$usersRootAce = Get-IcaclsSidAce -Sid $BuiltinUsersSid -Rights '(OI)(CI)RX'
-icacls $InstallRoot /inheritance:r /grant:r $adminRootAce $systemRootAce $usersRootAce | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Could not protect $InstallRoot." }
-Set-AdminOwner -Path $InstallRoot
-if (Test-Path -LiteralPath $AllowProxyExe -PathType Leaf) {
-    Stop-AgentSandboxProxy -Exe $AllowProxyExe
-}
+# Section 1 already protected $InstallRoot.
+Protect-AdminDirectory -Path $AllowProxyStateRoot
 Install-PinnedExecutable -Name 'wfp-lock' -DownloadUri $WfpLockUri `
-    -ExpectedSha256 $WfpLockSha256 -InstallRoot $ToolsRoot
+    -ExpectedSha256 $WfpLockSha256 -Destination $WfpLockExe
 Install-PinnedExecutable -Name 'allowproxy' -DownloadUri $AllowProxyUri `
-    -ExpectedSha256 $AllowProxySha256 -InstallRoot $AllowProxyStateRoot
-# Inline mode writes runtime files beside its executable. Keep the executable
-# admin-write-only before granting the launcher file creation in this directory.
-icacls $AllowProxyExe /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' '*S-1-5-32-545:RX' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Could not protect $AllowProxyExe." }
+    -ExpectedSha256 $AllowProxySha256 -Destination $AllowProxyExe
+# Inline mode writes runtime files beside its executable. The executable keeps
+# its protected admin-write-only ACL.
 $launcherCreateAce = "*${callingUserSid}:(WD)"
 $launcherFileAce = "*${callingUserSid}:(OI)(CI)(IO)M"
 icacls $AllowProxyStateRoot /grant:r $launcherCreateAce $launcherFileAce | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Could not protect $AllowProxyStateRoot." }
-foreach ($runtimeName in 'allowproxy.log', 'allowproxy.log.1', 'allowproxy.log.2', 'allowproxy.log.3') {
-    $runtimePath = Join-Path $AllowProxyStateRoot $runtimeName
-    if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) { continue }
-    if ((Get-Item -LiteralPath $runtimePath -Force).LinkType) {
-        throw "Refusing to update linked proxy runtime file: $runtimePath"
-    }
-    icacls $runtimePath /reset | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Could not protect $runtimePath." }
-    Set-AdminOwner -Path $runtimePath
-}
 
-# --- 1d. Write configuration and apply network settings ----------------------
-# config.json is the single source of truth for settings. It inherits the
-# admin-write / Users-RX Program Files ACL; Apply-Config re-locks it.
-Write-Step "Writing sandbox configuration to Program Files"
-if ((Test-Path -LiteralPath $InstalledConfigFile) -and (Get-Item -LiteralPath $InstalledConfigFile -Force).LinkType) {
-    throw "Refusing to write linked config: $InstalledConfigFile"
-}
-$config = Merge-AgentSandboxSettings -Base $settings -Override @{
-    setup = [ordered]@{
-        version              = $Version
-        createdAtUtc         = (Get-Date).ToUniversalTime().ToString('o')
-        userName             = $UserName
-        installedByUser      = $callingUser
-        launchAsVersion      = $LaunchAsVersion
-        wfpLockVersion       = $WfpLockVersion
-        allowProxyVersion    = $AllowProxyVersion
-        proxyOwnerSid        = $callingUserSid
-        provisionedWorkspace = $SandboxPath
-    }
-}
-Set-Content -LiteralPath $InstalledConfigFile -Value ($config | ConvertTo-Json -Depth 10) -Encoding utf8NoBOM
-Write-Host "  wrote $InstalledConfigFile" -ForegroundColor Green
+# --- 1d. Apply network settings -----------------------------------------------
 & $ApplyConfigSource
 
 # --- 2. Shared workspace permissions -----------------------------------------
 Write-Step "Configuring shared workspace at $SandboxPath"
-if (-not (Test-Path $SandboxPath)) {
+if (-not (Test-Path -LiteralPath $SandboxPath)) {
     New-Item -ItemType Directory -Path $SandboxPath -Force | Out-Null
     Write-Host "  created $SandboxPath" -ForegroundColor Green
 }
-# Grant calling user + AgentSandbox Modify on the workspace tree (inherited).
-# Repos beneath this dir are covered by inheritance.
-# Using icacls; (OI)(CI) = object + container inherit, M = Modify.
-icacls $SandboxPath /grant "${callingUser}:(OI)(CI)M" | Out-Null
-icacls $SandboxPath /grant "${UserName}:(OI)(CI)M"     | Out-Null
-Write-Host "  granted Modify to $callingUser and $UserName" -ForegroundColor Green
+# Folders created above the workspace inherit their parent's permissions.
+$workspaceIssue = Get-AgentSandboxWorkspaceIssue -Path $SandboxPath -InstallerSid $callingUserSid
+if ($workspaceIssue) {
+    throw "Refusing to use the sandbox workspace: $workspaceIssue Review or move it, then run setup again."
+}
+$unchanged = @(Reset-WorkspaceAcl -Path $SandboxPath -CallingUserSid $callingUserSid -SandboxSid $sandboxSid)
+# The launcher runs this check; fail here rather than at the next launch.
+$workspaceIssue = Get-AgentSandboxWorkspaceIssue -Path $SandboxPath -InstallerSid $callingUserSid -RequireProvisionedAcl
+if ($workspaceIssue) {
+    throw "The workspace is not as provisioned: $workspaceIssue Review it, then run setup again."
+}
+Write-Host "  made $callingUser the owner and granted Modify to $callingUser and $UserName" -ForegroundColor Green
+Write-Host "  $UserName cannot delete, rename or re-permission the workspace folder itself" -ForegroundColor Green
+if ($unchanged) {
+    # Hard-linked files share their permissions with a name outside the workspace.
+    Write-Warning "Left $($unchanged.Count) item(s) with their old permissions; $UserName may lack access to them:"
+    $unchanged | Select-Object -First 10 | ForEach-Object { Write-Warning "  $_" }
+    if ($unchanged.Count -gt 10) { Write-Warning "  ... and $($unchanged.Count - 10) more" }
+}
 
 # --- 3. Optional Claude Code managed settings deployment --------------------
 Write-Step "Optional Claude Code managed settings"
@@ -736,8 +960,8 @@ else {
 # Lock them admin-write / Users-RX so the agent cannot rewrite launch code.
 Write-Step "Copying trusted launch artifacts to Program Files"
 
-$bootstrapDir = $BootstrapRoot
-if (-not (Test-Path $bootstrapDir)) { New-Item -ItemType Directory -Path $bootstrapDir -Force | Out-Null }
+# The install root was protected in step 1.
+Protect-AdminDirectory -Path $BootstrapRoot
 $launchArtifacts = @(
     [pscustomobject]@{ Name = 'launcher'; Source = $LauncherSource; Destination = $LauncherScript },
     [pscustomobject]@{ Name = 'configuration apply command'; Source = $ApplyConfigSource; Destination = $ApplyConfigScript },
@@ -753,34 +977,8 @@ foreach ($artifact in $launchArtifacts) {
     if (-not (Test-Path $artifact.Source)) {
         throw "$($artifact.Name) source not found: $($artifact.Source)"
     }
-    Copy-Item -Path $artifact.Source -Destination $artifact.Destination -Force
+    Install-AgentSandboxProtectedFile -Destination $artifact.Destination -Source $artifact.Source -UsersRights 'RX'
     Write-Host "  wrote $($artifact.Destination)" -ForegroundColor Green
-}
-
-# Lock Program Files artifacts down: admin-write only, Users get read+execute
-# (read/run but not modify). Mirrors the managed-settings.json lock so the
-# sandbox user can't tamper with config or what runs at launch.
-$adminFullInheritAce = Get-IcaclsSidAce -Sid $BuiltinAdministratorsSid -Rights '(OI)(CI)F'
-$systemFullInheritAce = Get-IcaclsSidAce -Sid $LocalSystemSid -Rights '(OI)(CI)F'
-$usersReadExecuteInheritAce = Get-IcaclsSidAce -Sid $BuiltinUsersSid -Rights '(OI)(CI)RX'
-icacls $InstallRoot /inheritance:r /grant $adminFullInheritAce $systemFullInheritAce $usersReadExecuteInheritAce | Out-Null
-icacls $bootstrapDir /inheritance:r /grant $adminFullInheritAce $systemFullInheritAce $usersReadExecuteInheritAce | Out-Null
-$adminFullAce = Get-IcaclsSidAce -Sid $BuiltinAdministratorsSid -Rights 'F'
-$systemFullAce = Get-IcaclsSidAce -Sid $LocalSystemSid -Rights 'F'
-$usersReadExecuteAce = Get-IcaclsSidAce -Sid $BuiltinUsersSid -Rights 'RX'
-foreach ($protectedFile in @(
-        $InstalledConfigFile,
-        $LauncherScript,
-        $ApplyConfigScript,
-        $ConfigFunctionsScript,
-        $CheckerScript,
-        $ExposureCheckScript,
-        $ShellInitScript,
-        $DevShellScript,
-        $ClaudeWrapperScript,
-        $CopilotWrapperScript
-    )) {
-    icacls $protectedFile /inheritance:r /grant $adminFullAce $systemFullAce $usersReadExecuteAce | Out-Null
 }
 Write-Host "  locked Program Files artifacts: Administrators/SYSTEM full, Users read+execute" -ForegroundColor Green
 

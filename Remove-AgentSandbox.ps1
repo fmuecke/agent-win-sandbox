@@ -22,13 +22,18 @@
 .PARAMETER Force
     Skip the interactive confirmation prompt.
 
+.PARAMETER NetworkLockRemoved
+    Skip removing the AgentSandbox network lock. Use only after removing it
+    yourself, when removal refuses to run wfp-lock.exe.
+
 .EXAMPLE
     .\Remove-AgentSandbox.ps1
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [switch]$Force
+    [switch]$Force,
+    [switch]$NetworkLockRemoved
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,29 +52,54 @@ $ShortcutPaths = @(
     (Join-Path (Join-Path $env:PUBLIC 'Desktop') 'Agent Sandbox.lnk')
 )
 
+. (Join-Path (Join-Path $PSScriptRoot 'bootstrap') 'AgentSandboxConfig.ps1')
+
 function Write-Step { param($m) Write-Host "`n==> $m" -ForegroundColor Cyan }
 function Write-Removed { param($m) Write-Host "  removed $m" -ForegroundColor Green }
 function Write-Skipped { param($m) Write-Host "  skipped $m" -ForegroundColor Yellow }
-function Get-ConfiguredSandboxPath {
-    if (-not (Test-Path $ConfigFile)) {
-        return $null
+# Removal runs elevated and acts on config.json only if administrators alone
+# can change it. Returns the parsed config, or $null if it is missing or
+# untrusted. Executables are checked separately before they run.
+function Read-TrustedConfig {
+    if (-not (Test-Path -LiteralPath $ConfigFile)) { return $null }
+    $issue = (Get-AgentSandboxAdminItemIssue -Path $InstallRoot),
+    (Get-AgentSandboxAdminItemIssue -Path $ConfigFile -File) | Where-Object { $_ } | Select-Object -First 1
+    if (-not $issue) {
+        try { $config = Get-Content -LiteralPath $ConfigFile -Raw | ConvertFrom-Json }
+        catch { $config = $null }
+        if ($config -is [pscustomobject]) { return $config }
+        $issue = "$ConfigFile does not hold a JSON object."
     }
-
-    try {
-        $config = Get-Content $ConfigFile -Raw | ConvertFrom-Json
-        # 'sandboxPath' is the name used before the shared configuration.
-        $workspace = if ($config.workspace) { $config.workspace } else { $config.sandboxPath }
-        if (-not [string]::IsNullOrWhiteSpace($workspace)) {
-            return [string]$workspace
-        }
-    }
-    catch {
-        Write-Warning "Could not read sandbox path from ${ConfigFile}: $($_.Exception.Message)"
-    }
-
+    Write-Warning "Not trusting ${ConfigFile}: $issue Removal ignores it."
     return $null
 }
 
+# 'sandboxPath' is the name used before the shared configuration.
+function Get-ConfiguredSandboxPath {
+    $workspace = if ($TrustedConfig.workspace) { $TrustedConfig.workspace } else { $TrustedConfig.sandboxPath }
+    if ([string]::IsNullOrWhiteSpace($workspace)) { return $null }
+    return [string]$workspace
+}
+
+# Returns the launch-as version the installation uses. If config.json cannot be
+# trusted, the version comes from the installed launch-as-admin.exe instead,
+# read without running it and only if administrators alone can change it.
+function Get-ConfiguredLaunchAsVersion {
+    if ($TrustedConfig) { return [string]$TrustedConfig.setup.launchAsVersion }
+    $issue = Get-LaunchAsAdminIssue
+    if ($issue) { throw "Cannot determine the launch-as version: $issue" }
+    return 'v' + (Get-Item -LiteralPath $LaunchAsAdminExe).VersionInfo.ProductVersion
+}
+
+# Removal runs launch-as-admin.exe elevated, so only administrators may be able
+# to change it or its folder. Returns why not, or $null.
+function Get-LaunchAsAdminIssue {
+    return (Get-AgentSandboxAdminItemIssue -Path (Split-Path $LaunchAsAdminExe -Parent)),
+    (Get-AgentSandboxAdminItemIssue -Path $LaunchAsAdminExe -File) | Where-Object { $_ } | Select-Object -First 1
+}
+
+# Setup writes config.json before it installs launch-as and creates the account,
+# so a failed setup leaves config.json with or without the other two.
 function Stop-IfLegacyInstallationPresent {
     $hasConfig = Test-Path -LiteralPath $ConfigFile -PathType Leaf
     $hasInstalledClient = Test-Path -LiteralPath (Join-Path (Join-Path $env:ProgramFiles 'launch-as') 'launch-as.exe') -PathType Leaf
@@ -78,16 +108,19 @@ function Stop-IfLegacyInstallationPresent {
     if (-not $hasConfig -and -not $hasUser) {
         return
     }
-    if (-not $hasConfig -or (-not $hasInstalledClient)) {
+    if (-not $hasConfig -or ($hasUser -and -not $hasInstalledClient)) {
         throw "An incomplete Agent Sandbox installation was found. This removal script supports only launch-as $LaunchAsVersion and will not alter the account or files. Uninstall the matching earlier Agent Sandbox version first."
+    }
+    # An interrupted removal may leave only Program Files; no launch-as step remains.
+    if (-not $hasUser -and -not (Test-Path -LiteralPath $LaunchAsAdminExe -PathType Leaf)) {
+        return
     }
 
     try {
-        $installedConfig = Get-Content -LiteralPath $ConfigFile -Raw | ConvertFrom-Json
-        $installedVersion = [string]$installedConfig.setup.launchAsVersion
+        $installedVersion = Get-ConfiguredLaunchAsVersion
     }
     catch {
-        throw "An unreadable Agent Sandbox installation was found. This removal script will not alter it. Uninstall the matching earlier Agent Sandbox version first."
+        throw "Cannot verify which launch-as version Agent Sandbox uses, so this removal script will not alter it: $($_.Exception.Message)"
     }
 
     if ($installedVersion -notin $SupportedLaunchAsVersions) {
@@ -128,10 +161,38 @@ function Remove-SandboxShortcut {
     }
 }
 
+# The network lock is found by account name, so it must go before the account.
+# Removal runs wfp-lock.exe elevated, so it and its folder must be admin-only;
+# then no one else can add, replace or delete it before it runs. Without the
+# file, only a trusted config.json that says no policy was applied will do.
+function Assert-NetworkLockRemovable {
+    if (-not $user -or $NetworkLockRemoved) { return }
+    $issue = Get-AgentSandboxAdminItemIssue -Path $InstallRoot
+    if (-not $issue) {
+        if (Test-Path -LiteralPath $WfpLockExe) { $issue = Get-AgentSandboxAdminItemIssue -Path $WfpLockExe -File }
+        elseif (-not $NetworkLockNeverApplied) { $issue = "$WfpLockExe is missing, but a network lock may exist." }
+    }
+    if ($issue) {
+        throw "Cannot remove the network lock for '$UserName' safely: $issue From an elevated prompt, run 'wfp-lock.exe remove --user $UserName' with a trusted copy of wfp-lock.exe, then run removal again with -NetworkLockRemoved."
+    }
+}
+
 # --- 0. Resolve current state -------------------------------------------------
+$TrustedConfig = Read-TrustedConfig
 Stop-IfLegacyInstallationPresent
+# Past the preflight, config.json marks an installation with a supported
+# launch-as version. Without it, the account is gone too.
+$InstallationFound = Test-Path -LiteralPath $ConfigFile -PathType Leaf
 $ResolvedSandboxPath = Get-ConfiguredSandboxPath
 $user = Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue
+# Setup records installedLaunchAs and networkLockApplied before the actions;
+# earlier versions lack them. Explicit $false only: a missing field means unknown.
+$TrustedSetup = $TrustedConfig.setup
+$NetworkLockNeverApplied = $TrustedSetup -and $TrustedSetup.networkLockApplied -eq $false
+$SetupSkippedLaunchAs = $TrustedSetup -and $TrustedSetup.installedLaunchAs -eq $false
+Assert-NetworkLockRemovable
+$NetworkLockCleared = $NetworkLockRemoved -or -not $user
+$AccountRemoved = -not $user
 $sid = if ($user) { $user.SID.Value } else { $null }
 $profile = if ($sid) {
     Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue
@@ -140,48 +201,43 @@ else {
     $null
 }
 
-function Test-BrokerManagedSandbox {
-    if (-not (Test-Path -LiteralPath $ConfigFile -PathType Leaf)) {
-        return $false
+# Returns the accounts launch-as manages.
+function Get-LaunchAsAccountNames {
+    $issue = Get-LaunchAsAdminIssue
+    if ($issue) { throw "Refusing to run launch-as-admin.exe: $issue" }
+    $accounts = @(& $LaunchAsAdminExe list 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not list launch-as accounts: $($accounts -join ' ')"
     }
-
-    try {
-        $config = Get-Content -LiteralPath $ConfigFile -Raw | ConvertFrom-Json
-        return [string]$config.setup.launchAsVersion -in $SupportedLaunchAsVersions
+    $registered = @($accounts | ForEach-Object { ([string]$_).Trim() })
+    if ($registered.Count -eq 0 -or @($registered | Where-Object { -not $_ }).Count -gt 0) {
+        throw 'launch-as returned an empty account list.'
     }
-    catch {
-        Write-Warning "Could not read launch-as version from ${ConfigFile}: $($_.Exception.Message)"
-        return $false
+    if ($registered.Count -eq 1 -and $registered[0] -eq 'No broker accounts are registered.') {
+        return , @()
     }
-}
-
-function Get-ConfiguredLaunchAsVersion {
-    $config = Get-Content -LiteralPath $ConfigFile -Raw | ConvertFrom-Json
-    return [string]$config.setup.launchAsVersion
-}
-
-function Get-LaunchAsAdminExecutable {
-    if (Test-Path -LiteralPath $LaunchAsAdminExe -PathType Leaf) {
-        return $LaunchAsAdminExe
+    if ($registered -contains 'No broker accounts are registered.') {
+        throw 'launch-as returned an inconsistent account list.'
     }
-
-    throw "launch-as broker administration tool is missing: $LaunchAsAdminExe. Refusing to delete broker-managed '$UserName' without unenrolling it."
+    return , $registered
 }
 
 function Unenroll-SandboxBrokerAccount {
-    if (-not (Test-BrokerManagedSandbox)) {
+    if (-not $InstallationFound) { return }
+    if (-not (Test-Path -LiteralPath $LaunchAsAdminExe -PathType Leaf)) {
+        if ($user) {
+            throw "launch-as broker administration tool is missing: $LaunchAsAdminExe. Refusing to delete broker-managed '$UserName' without unenrolling it."
+        }
+        Write-Skipped 'launch-as broker enrollment (launch-as not installed)'
         return
     }
-    $launchAsAdmin = Get-LaunchAsAdminExecutable
-    $installedVersion = Get-ConfiguredLaunchAsVersion
-
+    # A failed setup may have installed launch-as without enrolling the account.
+    if ($UserName -notin (Get-LaunchAsAccountNames)) {
+        Write-Skipped "launch-as broker enrollment ('$UserName' not enrolled)"
+        return
+    }
     if ($PSCmdlet.ShouldProcess("broker-managed account '$UserName'", 'Unenroll')) {
-        if ($installedVersion -eq 'v1.0.0-preview') {
-            & $launchAsAdmin unenroll $UserName --force
-        }
-        else {
-            & $launchAsAdmin forget $UserName --force
-        }
+        & $LaunchAsAdminExe forget $UserName --force
         if ($LASTEXITCODE -ne 0) {
             throw "Could not unenroll broker-managed '$UserName' (exit code $LASTEXITCODE)."
         }
@@ -193,21 +249,19 @@ function Remove-LaunchAsInstallation {
         Write-Skipped 'launch-as installation (admin tool not found)'
         return
     }
+    # Only a trusted config.json can show that setup installed launch-as.
+    if (-not $TrustedConfig) {
+        Write-Skipped 'launch-as installation (no trusted config.json records whether setup installed it)'
+        return
+    }
+    # Setup may have enrolled the account in an existing broker; leave that installed.
+    if ($SetupSkippedLaunchAs) {
+        Write-Skipped 'launch-as installation (setup did not install it)'
+        return
+    }
 
-    $accounts = @(& $LaunchAsAdminExe list 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Could not list remaining launch-as accounts; leaving the shared component installed: $($accounts -join ' ')"
-    }
-    $registered = @($accounts | ForEach-Object { ([string]$_).Trim() })
-    if ($registered.Count -eq 0 -or @($registered | Where-Object { -not $_ }).Count -gt 0) {
-        throw 'launch-as returned an empty account list; leaving the shared component installed.'
-    }
-    if ($registered.Count -eq 1 -and $registered[0] -eq 'No broker accounts are registered.') {
-        $registered = @()
-    }
-    elseif ($registered -contains 'No broker accounts are registered.') {
-        throw 'launch-as returned an inconsistent account list; leaving the shared component installed.'
-    }
+    try { $registered = Get-LaunchAsAccountNames }
+    catch { throw "$($_.Exception.Message) Leaving the shared launch-as installed." }
     if ($WhatIfPreference) {
         $registered = @($registered | Where-Object { $_ -ne $UserName })
     }
@@ -220,11 +274,8 @@ function Remove-LaunchAsInstallation {
     }
     $installRoot = Split-Path $LaunchAsAdminExe -Parent
     if ($PSCmdlet.ShouldProcess($installRoot, 'Uninstall launch-as broker and executables')) {
-        if ((Get-Item -LiteralPath $installRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint -or
-            (Get-Item -LiteralPath $LaunchAsAdminExe -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to execute launch-as from a linked installation path: $installRoot"
-        }
-        # The uninstaller deletes launch-as-admin.exe. Run a protected sibling
+        # Get-LaunchAsAccountNames verified that only administrators can change
+        # this folder. The uninstaller deletes launch-as-admin.exe. Run a protected sibling
         # copy so Windows does not keep the installed executable open.
         $uninstaller = Join-Path $installRoot "launch-as-uninstall-$([guid]::NewGuid().ToString('N')).exe"
         Copy-Item -LiteralPath $LaunchAsAdminExe -Destination $uninstaller
@@ -296,18 +347,23 @@ if (-not $Force -and -not $WhatIfPreference) {
 
 # --- 0b. Remove the account network lock and proxy ---------------------------
 Write-Step "Removing AgentSandbox network controls"
-if (Test-Path -LiteralPath $AllowProxyExe -PathType Leaf) {
-    if ($PSCmdlet.ShouldProcess('Agent Sandbox network proxy', 'Stop')) {
-        . (Join-Path (Join-Path $PSScriptRoot 'bootstrap') 'AgentSandboxConfig.ps1')
-        Stop-AgentSandboxProxy -Exe $AllowProxyExe
-        Write-Removed 'network proxy process'
-    }
+# The launcher can write files beside the proxy: end its process instead of
+# running it.
+if ($PSCmdlet.ShouldProcess('Agent Sandbox network proxy', 'Stop process') -and
+    (Stop-AgentSandboxProxyProcess -Exe $AllowProxyExe)) {
+    Write-Removed 'network proxy process'
 }
-if ($user -and (Test-Path -LiteralPath $WfpLockExe -PathType Leaf)) {
-    if ($PSCmdlet.ShouldProcess("network lock for '$UserName'", 'Remove')) {
+if (-not $NetworkLockCleared) {
+    Assert-NetworkLockRemovable
+    if (-not (Test-Path -LiteralPath $WfpLockExe -PathType Leaf)) {
+        Write-Skipped 'network lock (setup never applied one)'
+        $NetworkLockCleared = $true
+    }
+    elseif ($PSCmdlet.ShouldProcess("network lock for '$UserName'", 'Remove')) {
         & $WfpLockExe remove --user $UserName
         if ($LASTEXITCODE -ne 0) { throw "Could not remove the network lock for '$UserName'." }
         Write-Removed "network lock for '$UserName'"
+        $NetworkLockCleared = $true
     }
 }
 elseif (-not $user -and (Test-Path -LiteralPath $WfpLockExe -PathType Leaf)) {
@@ -339,17 +395,34 @@ elseif ($PSCmdlet.ShouldProcess("user profile '$($profile.LocalPath)'", 'Remove'
 Write-Step "Removing local user '$UserName'"
 if ($user) {
     if ($PSCmdlet.ShouldProcess("local user '$UserName'", 'Remove')) {
+        # Without the account, its network lock can no longer be found by name.
+        if (-not $NetworkLockCleared) {
+            throw "Keeping '$UserName' because its network lock was not removed. Run removal again and allow removing the network lock."
+        }
         Remove-LocalUser -Name $UserName
         Write-Removed "local user '$UserName'"
+        $AccountRemoved = $true
     }
 }
 else {
     Write-Skipped "local user '$UserName' (not found)"
 }
+# A retry needs config.json, wfp-lock and launch-as while the account exists.
+$KeepForRetry = -not $AccountRemoved -and -not $WhatIfPreference
 
-# --- 6. Remove installed sandbox files ---------------------------------------
+# --- 6. Remove the shared broker when unused ---------------------------------
+# Before Program Files: a retry needs config.json to tell whether setup
+# installed launch-as.
+Write-Step 'Removing launch-as when it has no other accounts'
+if ($KeepForRetry) { Write-Skipped "launch-as installation (kept until '$UserName' is removed)" }
+else { Remove-LaunchAsInstallation }
+
+# --- 7. Remove installed sandbox files ---------------------------------------
 Write-Step "Removing Program Files sandbox files"
-if (Test-Path $InstallRoot) {
+if ($KeepForRetry) {
+    Write-Skipped "$InstallRoot (kept until '$UserName' is removed)"
+}
+elseif (Test-Path $InstallRoot) {
     if ($PSCmdlet.ShouldProcess($InstallRoot, 'Remove installed sandbox files recursively')) {
         $expectedRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'agent-win-sandbox'
         if ([IO.Path]::GetFullPath($InstallRoot) -ine [IO.Path]::GetFullPath($expectedRoot) -or
@@ -364,14 +437,14 @@ else {
     Write-Skipped "$InstallRoot (not found)"
 }
 
-# --- 7. Remove the shared broker when unused ---------------------------------
-Write-Step 'Removing launch-as when it has no other accounts'
-Remove-LaunchAsInstallation
-
 # --- 8. Done ------------------------------------------------------------------
+if ($KeepForRetry) {
+    Write-Warning "Removal incomplete: '$UserName' still exists. Run removal again to finish."
+    exit 1
+}
 Write-Step "Removal complete"
 $workspaceMessage = if ([string]::IsNullOrWhiteSpace($ResolvedSandboxPath)) {
-    '  (unknown - config was missing or unreadable before Program Files cleanup)'
+    '  (unknown - config was missing, unreadable or untrusted before Program Files cleanup)'
 }
 else {
     "  $ResolvedSandboxPath"

@@ -77,29 +77,36 @@ $ConfigFile = Join-Path $InstallRoot 'config.json'
 $WfpLockExe = Join-Path $InstallRoot 'wfp-lock.exe'
 $AllowProxyStateRoot = Join-Path $InstallRoot 'allowproxy'
 $AllowProxyExe = Join-Path $AllowProxyStateRoot 'allowproxy.exe'
-$AdminFullAce = '*S-1-5-32-544:F'
-$SystemFullAce = '*S-1-5-18:F'
-$UsersReadExecuteAce = '*S-1-5-32-545:RX'
-
-. (Join-Path (Join-Path $PSScriptRoot 'bootstrap') 'AgentSandboxConfig.ps1')
+$ConfigFunctionsSource = Join-Path (Join-Path $PSScriptRoot 'bootstrap') 'AgentSandboxConfig.ps1'
 
 function Write-Step { param($m) Write-Host "`n==> $m" -ForegroundColor Cyan }
 
-function Protect-AdminFile {
+# This script runs elevated, so everything it loads or runs must be changeable
+# only by administrators. Returns why $Path is not, or $null. It checks the
+# shared functions before they load and so repeats Get-AgentSandboxAdminItemIssue.
+function Get-AdminOnlyIssue {
     param([string]$Path)
 
-    icacls $Path /inheritance:r /grant:r $AdminFullAce $SystemFullAce $UsersReadExecuteAce | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Could not protect $Path." }
-    icacls $Path /setowner '*S-1-5-32-544' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Could not set Administrators as owner of $Path." }
-}
-
-function Assert-NotLinked {
-    param([string]$Path)
-
-    if ((Test-Path -LiteralPath $Path) -and (Get-Item -LiteralPath $Path -Force).LinkType) {
-        throw "Refusing to write linked file: $Path"
+    $adminSids = @(
+        'S-1-5-32-544',    # Administrators
+        'S-1-5-18',        # SYSTEM
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'    # TrustedInstaller
+    )
+    $rights = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        return "$Path is a link."
     }
+    $acl = Get-Acl -LiteralPath $Path
+    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -notin $adminSids) { return "$Path is owned by $ownerSid." }
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in $adminSids) { continue }
+        if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+        if (($rule.FileSystemRights -band $rights) -or ([int64]$rule.FileSystemRights -band 0x50000000)) {
+            return "$($rule.IdentityReference.Value) can change $Path or its entries."
+        }
+    }
+    return $null
 }
 
 # --- Pre-flight ---------------------------------------------------------------
@@ -114,6 +121,30 @@ $sandboxProfile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$($
 if ($sandboxProfile -and $sandboxProfile.Loaded) {
     throw "Close all '$UserName' sessions before applying the configuration."
 }
+
+function Assert-AdminOnly {
+    param([object[]]$Issues)
+
+    $issue = $Issues | Where-Object { $_ } | Select-Object -First 1
+    if ($issue) {
+        throw "Refusing to apply the configuration: $issue Uninstall with Remove-AgentSandbox.ps1, then run setup again."
+    }
+}
+
+# Setup runs this script from its source folder, which the installing
+# administrator already trusts; the installed copy loads its functions from
+# Program Files. The proxy is only stopped, never run, so it needs no check.
+if ([IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') -ieq [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\')) {
+    Assert-AdminOnly @(foreach ($path in $InstallRoot, (Split-Path $ConfigFunctionsSource -Parent), $ConfigFunctionsSource) {
+            Get-AdminOnlyIssue -Path $path
+        })
+}
+. $ConfigFunctionsSource
+Assert-AdminOnly @(
+    Get-AgentSandboxAdminItemIssue -Path $InstallRoot
+    Get-AgentSandboxAdminItemIssue -Path $ConfigFile -File
+    Get-AgentSandboxAdminItemIssue -Path $WfpLockExe -File
+)
 
 $config = Read-AgentSandboxConfig -Path $ConfigFile
 $settings = Get-AgentSandboxSettings -Config $config
@@ -131,9 +162,10 @@ $lockEndpoints = Get-AgentSandboxLockEndpoints -Settings $settings
 
 # --- Proxy policy -------------------------------------------------------------
 # The launcher starts the proxy as the launcher account; a proxy started here
-# would run with this elevated token.
+# would run with this elevated token. The launcher can write the runtime files,
+# so end the process without reading them or running the proxy.
 Write-Step "Stopping the network proxy"
-Stop-AgentSandboxProxy -Exe $AllowProxyExe
+$null = Stop-AgentSandboxProxyProcess -Exe $AllowProxyExe
 $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $proxyPort -ErrorAction SilentlyContinue)
 if ($listeners.Count -gt 0) {
     throw "TCP port $proxyPort is in use (PID: $(($listeners.OwningProcess | Sort-Object -Unique) -join ', ')). Choose another proxy.port in $ConfigFile."
@@ -145,6 +177,12 @@ foreach ($allowedHost in $settings.proxy.allowedHosts) {
 
 # --- Network lock -------------------------------------------------------------
 Write-Step "Applying the network lock for '$UserName'"
+# From here on a policy may exist; removal then needs wfp-lock.exe while the
+# account still exists.
+if ($setup['networkLockApplied'] -ne $true) {
+    $setup['networkLockApplied'] = $true
+    Install-AgentSandboxProtectedFile -Destination $ConfigFile -Content ($config | ConvertTo-Json -Depth 10) -UsersRights 'RX'
+}
 & $WfpLockExe apply --user $UserName --allow $lockEndpoints
 if ($LASTEXITCODE -ne 0) { throw "Could not apply wfp-lock for '$UserName'." }
 & $WfpLockExe verify --user $UserName --allow $lockEndpoints
@@ -157,9 +195,7 @@ foreach ($entry in $settings.directEndpoints) {
 # --- Record the applied settings ---------------------------------------------
 $setup['appliedSettingsHash'] = Get-AgentSandboxSettingsHash -Config $config
 $setup['appliedAtUtc'] = (Get-Date).ToUniversalTime().ToString('o')
-Assert-NotLinked -Path $ConfigFile
-Set-Content -LiteralPath $ConfigFile -Value ($config | ConvertTo-Json -Depth 10) -Encoding utf8NoBOM
-Protect-AdminFile -Path $ConfigFile
+Install-AgentSandboxProtectedFile -Destination $ConfigFile -Content ($config | ConvertTo-Json -Depth 10) -UsersRights 'RX'
 
 Write-Step "Configuration applied"
 Write-Host 'The launcher starts the proxy on the next Agent Sandbox start.'

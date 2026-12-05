@@ -3,6 +3,30 @@
 All notable user-facing changes are documented here. Earlier history is in the
 Git log.
 
+## Unreleased
+
+- Fixed (security): Setup could grant `AgentSandbox` Modify on any folder
+  through a junctioned workspace. Setup now refuses linked workspaces.
+- Changed (breaking): Setup installs fresh only. Remove an existing
+  installation with `Remove-AgentSandbox.ps1` first. Removal also cleans up
+  after a failed setup.
+- Fixed: Removal keeps the account until its network lock is removed.
+- Changed: After confirmation, setup makes you the owner of everything in an
+  existing workspace and resets all its permissions. The workspace no longer
+  inherits permissions; `AgentSandbox` cannot delete, rename or re-permission it.
+- Changed: Setup refuses a workspace that someone else owns or may
+  re-permission, and a workspace that overlaps the setup files.
+- Fixed: Setup resets Program Files permissions and stops on ACL errors.
+- Fixed: Setup, Apply-Config and removal no longer trust settings or
+  programs in Program Files that a non-administrator could change. They stop
+  the proxy process instead of running the proxy.
+- Fixed: A failed update keeps the previous installed file instead of
+  deleting it.
+- Changed: Exposure checker R-DESKTOP also probes keyboard hooks and
+  clipboard reads, without capturing input or data.
+- Changed: Exposure checker skips junctions whose target it already checked.
+- Changed: Scripts do auto-elevate and stay open for result inspection
+
 ## 1.0.0 - 2026-10-20
 
 - Changed: Update the pinned `launch-as` release to `v1.5.0` and launch with

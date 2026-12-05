@@ -140,7 +140,7 @@ try {
     }
     Write-Output 'PASS: settings hash'
 
-    # Setup precedence: defaults < installed < -ConfigFile < -SandboxPath/-ProxyPort.
+    # Setup precedence: defaults < -ConfigFile < -SandboxPath/-ProxyPort.
     $setupSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Setup-AgentSandbox.ps1') -Raw
     $ast = [Management.Automation.Language.Parser]::ParseInput($setupSource, [ref]$null, [ref]$null)
     $definition = $ast.Find({
@@ -149,40 +149,33 @@ try {
         }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
     $SettingsDefaultsSource = Join-Path $PSScriptRoot '..\config\agent-sandbox.json'
-    $installed = Read-Fixture '{"workspace":"D:\\AgentSandbox","proxy":{"port":9000,"allowedHosts":["installed.test:443"]},"directEndpoints":[{"endpoint":"10.0.0.1:22","label":"Build host"}]}'
     $overridePath = Join-Path $fixtureRoot 'override.json'
-    Set-Content -LiteralPath $overridePath -Encoding utf8NoBOM -Value '{"proxy":{"allowedHosts":["override.test:443"]},"directEndpoints":[]}'
     $script:prompts = 0
     function Read-Host { param($Prompt) $script:prompts++; '' }
 
     $ConfigFile = $null; $SandboxPath = $null; $ProxyPort = 0
-    $resolved = Resolve-Settings -InstalledSettings $null
+    $resolved = Resolve-Settings
     if ($resolved.workspace -ne 'C:\AgentSandbox' -or $resolved.proxy.port -ne 8080 -or $script:prompts -ne 1) {
-        throw 'New installation must prompt for the workspace and use defaults.'
+        throw 'Setup must prompt for the workspace and use defaults.'
     }
 
     $script:prompts = 0
-    $resolved = Resolve-Settings -InstalledSettings $installed
-    if ($resolved.workspace -ne 'D:\AgentSandbox' -or $resolved.proxy.port -ne 9000 -or
-        ($resolved.proxy.allowedHosts -join ',') -ne 'installed.test:443' -or $resolved.directEndpoints.Count -ne 1 -or $script:prompts -ne 0) {
-        throw 'Update must keep installed settings without prompting.'
-    }
-
+    Set-Content -LiteralPath $overridePath -Encoding utf8NoBOM -Value '{"workspace":"D:\\AgentSandbox","proxy":{"allowedHosts":["override.test:443"]},"directEndpoints":[]}'
     $ConfigFile = $overridePath
-    $resolved = Resolve-Settings -InstalledSettings $installed
-    if ($resolved.workspace -ne 'D:\AgentSandbox' -or $resolved.proxy.port -ne 9000 -or
-        ($resolved.proxy.allowedHosts -join ',') -ne 'override.test:443' -or $resolved.directEndpoints.Count -ne 0) {
-        throw '-ConfigFile must replace the lists it names and keep other settings.'
+    $resolved = Resolve-Settings
+    if ($resolved.workspace -ne 'D:\AgentSandbox' -or $resolved.proxy.port -ne 8080 -or
+        ($resolved.proxy.allowedHosts -join ',') -ne 'override.test:443' -or $resolved.directEndpoints.Count -ne 0 -or $script:prompts -ne 0) {
+        throw '-ConfigFile must replace the settings it names, keep the other defaults, and skip the workspace prompt.'
     }
 
     $SandboxPath = 'E:\AgentSandbox'; $ProxyPort = 9100
-    $resolved = Resolve-Settings -InstalledSettings $installed
+    $resolved = Resolve-Settings
     if ($resolved.workspace -ne 'E:\AgentSandbox' -or $resolved.proxy.port -ne 9100 -or $script:prompts -ne 0) {
-        throw 'Parameters must override -ConfigFile and installed settings.'
+        throw 'Parameters must override -ConfigFile.'
     }
 
     Set-Content -LiteralPath $overridePath -Encoding utf8NoBOM -Value '{"setup":{"proxyOwnerSid":"S-1-1-0"}}'
-    Assert-Rejected '-ConfigFile with setup section' { Resolve-Settings -InstalledSettings $installed } "must not contain the generated 'setup'"
+    Assert-Rejected '-ConfigFile with setup section' { Resolve-Settings } "must not contain the generated 'setup'"
     Write-Output 'PASS: setup settings precedence'
 
     # Run only the exposure shortcut against a fixture checker, not installed code.

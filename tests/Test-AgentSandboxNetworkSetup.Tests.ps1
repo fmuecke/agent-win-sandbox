@@ -36,9 +36,18 @@ foreach ($case in 'apply', 'port-in-use', 'stop-failure', 'apply-failure', 'veri
         $proxyPort = 18080
         $lockEndpoints = Get-AgentSandboxLockEndpoints -Settings $settings
         $events = [Collections.Generic.List[string]]::new()
+        $setup = [ordered]@{ networkLockApplied = $false }
+        $config = [ordered]@{ setup = $setup }
 
         function Test-Path { param($LiteralPath, $PathType) $true }
-        function Stop-AgentSandboxProxy {
+        function Install-AgentSandboxProtectedFile {
+            param($Destination, $Content, $UsersRights)
+            if ($Destination -ne $ConfigFile -or ($Content | ConvertFrom-Json).setup.networkLockApplied -ne $true) {
+                throw 'Must record a possible network lock in config.json.'
+            }
+            $events.Add('record')
+        }
+        function Stop-AgentSandboxProxyProcess {
             param($Exe)
             if ($Exe -ne $AllowProxyExe) { throw 'Wrong proxy executable.' }
             $events.Add('stop')
@@ -68,8 +77,8 @@ foreach ($case in 'apply', 'port-in-use', 'stop-failure', 'apply-failure', 'veri
         $expected = switch ($case) {
             'stop-failure' { 'stop' }
             'port-in-use' { 'stop' }
-            'apply-failure' { 'stop,apply' }
-            default { 'stop,apply,verify' }
+            'apply-failure' { 'stop,record,apply' }
+            default { 'stop,record,apply,verify' }
         }
         if (($events -join ',') -ne $expected) { throw "$case : unexpected order: $events; failure: $failure" }
         if ([bool]$failure -ne ($case -ne 'apply')) { throw "$case : unexpected result: $failure" }
@@ -87,53 +96,42 @@ Write-Output 'PASS: setup delegates to Apply-Config'
 
 # Exercise only installation orchestration; all host mutations are mocked.
 $installNetwork = Get-ScriptSection -Source $source -StartMarker '# --- 1c.' -EndMarker '# --- 1d.'
-foreach ($case in 'fresh', 'existing-inline') {
-    & {
-        $InstallRoot = 'C:\Program Files\fixture'
-        $ToolsRoot = $InstallRoot
-        $AllowProxyStateRoot = Join-Path $InstallRoot 'allowproxy'
-        $AllowProxyExe = Join-Path $AllowProxyStateRoot 'allowproxy.exe'
-        $callingUserSid = 'S-1-5-21-1-2-3-1001'
-        $events = [Collections.Generic.List[string]]::new()
-        function Test-Path {
-            param($LiteralPath, $PathType)
-            return $LiteralPath -eq $AllowProxyExe -and $case -eq 'existing-inline'
-        }
-        function New-Item { }
-        function Get-Item { [pscustomobject]@{ Attributes = [IO.FileAttributes]::Directory } }
-        function Get-IcaclsSidAce { }
-        function Set-AdminOwner { }
-        function Write-Step { }
-        function Install-PinnedExecutable {
-            param($Name, $DownloadUri, $ExpectedSha256, $InstallRoot)
-            if ($Name -eq 'allowproxy' -and $InstallRoot -ne $AllowProxyStateRoot) { throw 'Wrong proxy install directory.' }
-            $events.Add("install:$Name")
-        }
-        function icacls {
-            if ($args[0] -eq $AllowProxyExe) {
-                if (($args -join '|') -cne "$AllowProxyExe|/inheritance:r|/grant:r|*S-1-5-32-544:F|*S-1-5-18:F|*S-1-5-32-545:RX") {
-                    throw 'Proxy executable must remain admin-write-only.'
-                }
-                $events.Add('protect-exe')
-            }
-            if ($args[0] -eq $AllowProxyStateRoot) {
-                if (($args -join '|') -cne "$AllowProxyStateRoot|/grant:r|*${callingUserSid}:(WD)|*${callingUserSid}:(OI)(CI)(IO)M") {
-                    throw 'Wrong runtime directory permissions.'
-                }
-                $events.Add('grant-runtime')
-            }
-            $global:LASTEXITCODE = 0
-        }
-        function Stop-AgentSandboxProxy { $events.Add('stop-inline') }
-        $failure = $null
-        try { & $installNetwork } catch { $failure = $_ }
-        $expected = 'install:wfp-lock,install:allowproxy,protect-exe,grant-runtime'
-        if ($case -eq 'existing-inline') { $expected = "stop-inline,$expected" }
-        if (($events -join ',') -ne $expected -or $failure) {
-            throw "$case : unexpected installation order: $events; failure: $failure"
-        }
-        Write-Output "PASS: proxy installation $case"
+& {
+    $InstallRoot = 'C:\Program Files\fixture'
+    $WfpLockExe = Join-Path $InstallRoot 'wfp-lock.exe'
+    $AllowProxyStateRoot = Join-Path $InstallRoot 'allowproxy'
+    $AllowProxyExe = Join-Path $AllowProxyStateRoot 'allowproxy.exe'
+    $callingUserSid = 'S-1-5-21-1-2-3-1001'
+    $events = [Collections.Generic.List[string]]::new()
+    function Write-Step { }
+    function Protect-AdminDirectory {
+        param($Path, [switch]$KeepAcl)
+        if ($Path -ne $AllowProxyStateRoot -or $KeepAcl) { throw 'Proxy directory must be admin-only.' }
+        $events.Add('protect-dir')
     }
+    function Install-PinnedExecutable {
+        param($Name, $DownloadUri, $ExpectedSha256, $Destination)
+        if ($Destination -ne @{ 'wfp-lock' = $WfpLockExe; allowproxy = $AllowProxyExe }[$Name]) {
+            throw "Wrong destination for ${Name}: $Destination"
+        }
+        $events.Add("install:$Name")
+    }
+    function icacls {
+        if ($args[0] -eq $AllowProxyStateRoot) {
+            if (($args -join '|') -cne "$AllowProxyStateRoot|/grant:r|*${callingUserSid}:(WD)|*${callingUserSid}:(OI)(CI)(IO)M") {
+                throw 'Wrong runtime directory permissions.'
+            }
+            $events.Add('grant-runtime')
+        }
+        $global:LASTEXITCODE = 0
+    }
+    $failure = $null
+    try { & $installNetwork } catch { $failure = $_ }
+    $expected = 'protect-dir,install:wfp-lock,install:allowproxy,grant-runtime'
+    if (($events -join ',') -ne $expected -or $failure) {
+        throw "Unexpected installation order: $events; failure: $failure"
+    }
+    Write-Output 'PASS: proxy installation'
 }
 
 # The installed-state checker must not require superseded firewall metadata or rules.
@@ -145,21 +143,16 @@ Write-Output 'PASS: checker has no legacy firewall requirements'
 
 # Load only the port-selection functions, with external operations mocked.
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$null)
-foreach ($name in 'Test-ExistingSandboxProxyListener', 'Resolve-ProxyPort') {
-    $definition = $ast.Find({
-            param($node)
-            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
-        }, $true)
-    if (-not $definition) { throw "Function not found: $name" }
-    . ([scriptblock]::Create($definition.Extent.Text))
-}
+$definition = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Resolve-ProxyPort'
+    }, $true)
+if (-not $definition) { throw 'Function not found: Resolve-ProxyPort' }
+. ([scriptblock]::Create($definition.Extent.Text))
 
 foreach ($case in 'free-default', 'free-custom', 'conflict', 'custom-conflict', 'invalid-and-occupied',
-    'existing-proxy', 'other-executable', 'wrong-pid', 'wrong-port',
-    'missing-config', 'second-listener', 'cancel', 'query-failure') {
+    'second-listener', 'cancel', 'query-failure') {
     & {
-        $AllowProxyExe = 'Invoke-TestProxyStatus'
-        $AllowProxyStateRoot = 'C:\Program Files\fixture'
         $requestedPort = if ($case -in 'free-custom', 'custom-conflict') { 19090 } else { 8080 }
         $answers = [Collections.Generic.Queue[string]]::new()
         if ($case -eq 'invalid-and-occupied') {
@@ -181,31 +174,6 @@ foreach ($case in 'free-default', 'free-custom', 'conflict', 'custom-conflict', 
                 }
             }
         }
-        function Get-Process {
-            param($Id, $ErrorAction)
-            $path = switch ($case) {
-                'other-executable' { 'C:\unrelated\allowproxy.exe' }
-                'conflict' { 'C:\unrelated\service.exe' }
-                'custom-conflict' { 'C:\unrelated\service.exe' }
-                'invalid-and-occupied' { 'C:\unrelated\service.exe' }
-                'cancel' { 'C:\unrelated\service.exe' }
-                default { $AllowProxyExe }
-            }
-            [pscustomobject]@{ Path = $path }
-        }
-        function Test-Path {
-            param($LiteralPath, $PathType)
-            if ($case -eq 'missing-config') { return $false }
-            return $LiteralPath -eq (Join-Path $AllowProxyStateRoot "allowproxy.inline-$requestedPort.json")
-        }
-        function Invoke-TestProxyStatus {
-            param($Operation, $Config)
-            if ($Operation -ne 'status' -or $Config -ne (Join-Path $AllowProxyStateRoot "allowproxy.inline-$requestedPort.json")) { throw 'Wrong proxy status query.' }
-            $global:LASTEXITCODE = 0
-            $statusPid = if ($case -eq 'wrong-pid') { 99 } else { 42 }
-            $statusPort = if ($case -eq 'wrong-port') { 8081 } else { $requestedPort }
-            "allowproxy: running (pid $statusPid) on 127.0.0.1:$statusPort -config $Config"
-        }
         function Read-Host {
             param($Prompt)
             $prompts.Add($Prompt)
@@ -224,7 +192,7 @@ foreach ($case in 'free-default', 'free-custom', 'conflict', 'custom-conflict', 
             }
         }
         else {
-            $noPrompt = $case -in 'free-default', 'free-custom', 'existing-proxy'
+            $noPrompt = $case -in 'free-default', 'free-custom'
             $expectedPort = if ($noPrompt) { $requestedPort } else { 18080 }
             $expectedPrompts = if ($noPrompt) { 0 } elseif ($case -eq 'invalid-and-occupied') { 5 } else { 1 }
             if ($failure -or $selectedPort -ne $expectedPort -or $prompts.Count -ne $expectedPrompts) {

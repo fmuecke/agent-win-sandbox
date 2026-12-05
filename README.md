@@ -86,7 +86,7 @@ Use `-ProxyPort 18080` to try another port, or `-PrepareOnly` to create and insp
 
 ## Installation
 
-Note: Existing installations must be removed with their matching `Remove-AgentSandbox.ps1` before setup. There is no automatic migration.
+Note: Setup installs fresh only. Remove an existing installation, including an older version, with `Remove-AgentSandbox.ps1` first. There is no automatic migration.
 
 Run once from PowerShell 7, using the account that will normally launch the sandbox. Setup requests administrator elevation when needed:
 
@@ -94,7 +94,7 @@ Run once from PowerShell 7, using the account that will normally launch the sand
 .\Setup-AgentSandbox.ps1 -ProxyPort 8080
 ```
 
-Run setup and removal only from a reviewed release or a clone the agent cannot write. An elevated script in an agent-writable checkout runs whatever the agent changed in it, with administrator rights.
+Run setup and removal only from a reviewed release or a clone the agent cannot write. An elevated script in an agent-writable checkout runs whatever the agent changed in it, with administrator rights. Setup refuses to run from inside the workspace.
 
 Setup optionally deploys the Claude Code managed settings to `C:\Program Files\ClaudeCode\managed-settings.json`; it asks before replacing an existing file because this policy is machine-wide and shared by every Claude Code user. 
 It downloads and hash-verifies the `launch-as` package, then lets `launch-as-admin` install the broker and all command-line tools together under `C:\Program Files\launch-as`. It also installs pinned `wfp-lock` and `allowproxy` binaries under protected `C:\Program Files\agent-win-sandbox`, writes the protected `config.json`, and runs `Apply-Config.ps1` to apply the per-user WFP lock. The launcher passes the proxy policy directly to `allowproxy -config-json`, derived from `config.json`. Background mode keeps a temporary JSON and PID file beside `allowproxy\allowproxy.exe` until the proxy stops; no separate policy file is maintained.
@@ -134,7 +134,9 @@ To change settings without setup, edit `config.json` as administrator, close all
 & "$env:ProgramFiles\agent-win-sandbox\Apply-Config.ps1"
 ```
 
-The launcher refuses to start while settings are unapplied, or if a non-admin can modify the config or the bootstrap scripts. Every session verifies the WFP lock against `config.json` first and closes on mismatch. A workspace change requires setup, which provisions the new folder.
+The launcher refuses to start while settings are unapplied, or if a non-admin can modify the config or the bootstrap scripts. Every session verifies the WFP lock against `config.json` first and closes on mismatch. A workspace change requires removal and a new setup.
+
+Setup resets the owner and permissions of everything in an existing workspace after confirmation; see [workspace protection](docs/FULL-GUIDE.md#workspace-protection).
 
 The shared workspace remains untouched by removal.
 

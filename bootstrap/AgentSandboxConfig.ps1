@@ -195,6 +195,149 @@ function Test-AgentSandboxSettings {
     return , $warnings.ToArray()
 }
 
+# --- Workspace ----------------------------------------------------------------
+# Setup changes the workspace ACL elevated, so no one but administrators and the
+# installing user may be able to replace a folder above the workspace with a
+# link. AgentSandbox cannot delete, rename or re-permission the workspace
+# itself; the launcher refuses it if it has become a link.
+$AgentSandboxWorkspaceAdminSids = @(
+    'S-1-5-32-544',    # Administrators
+    'S-1-5-18',        # SYSTEM
+    'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'    # TrustedInstaller, owns C:\
+)
+# DeleteSubdirectoriesAndFiles on a folder allows deleting or renaming its
+# entries, such as the workspace below it.
+$AgentSandboxControlRights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+$AgentSandboxGenericAllRight = 0x10000000
+# Any change to an admin-only directory or its entries.
+$AgentSandboxWriteRights = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+$AgentSandboxGenericWriteRights = 0x50000000    # GENERIC_ALL | GENERIC_WRITE
+
+# Returns why an untrusted principal holds any of $Rights on the object behind
+# $Acl, or $null.
+function Get-AgentSandboxControlAceIssue {
+    param(
+        [Security.AccessControl.FileSystemSecurity]$Acl,
+        [string[]]$TrustedSids,
+        [string]$Path,
+        [Security.AccessControl.FileSystemRights]$Rights = $AgentSandboxControlRights,
+        [int64]$GenericRights = $AgentSandboxGenericAllRight
+    )
+
+    foreach ($rule in $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in $TrustedSids) { continue }
+        if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+        if (($rule.FileSystemRights -band $Rights) -or ([int64]$rule.FileSystemRights -band $GenericRights)) {
+            return "$($rule.IdentityReference.Value) can change $Path or its entries."
+        }
+    }
+    return $null
+}
+
+# Returns why $Path is not a plain directory (with -File, a plain file) that
+# only administrators own and can change, or $null.
+function Get-AgentSandboxAdminItemIssue {
+    param([string]$Path, [switch]$File)
+
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($item.PSIsContainer -eq [bool]$File)) {
+        return "$Path is not a plain $(if ($File) { 'file' } else { 'directory' })."
+    }
+    $acl = Get-Acl -LiteralPath $Path
+    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -notin $AgentSandboxWorkspaceAdminSids) { return "$Path is owned by $ownerSid." }
+    return Get-AgentSandboxControlAceIssue -Acl $acl -TrustedSids $AgentSandboxWorkspaceAdminSids -Path $Path `
+        -Rights $AgentSandboxWriteRights -GenericRights $AgentSandboxGenericWriteRights
+}
+
+# Replaces $Destination with an admin-owned file that has its final protected
+# ACL from the start: the content is staged beside it and renamed over the old
+# file in one step, so a failure leaves the old file intact. No ACL, owner or
+# link of the old file carries over. Use only in admin-only directories.
+function Install-AgentSandboxProtectedFile {
+    param([string]$Destination, [string]$Source, [string]$Content, [ValidateSet('R', 'RX')][string]$UsersRights)
+
+    $existing = Get-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    if ($existing -and (($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $existing.PSIsContainer)) {
+        throw "Refusing to replace linked path or directory: $Destination"
+    }
+    $bytes = if ($Source) { [IO.File]::ReadAllBytes($Source) }
+    else { [Text.UTF8Encoding]::new($false).GetBytes($Content + [Environment]::NewLine) }
+    $security = [Security.AccessControl.FileSecurity]::new()
+    $security.SetSecurityDescriptorSddlForm("O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;$(@{ R = 'FR'; RX = 'FRFX' }[$UsersRights]);;;BU)")
+    $staged = Join-Path (Split-Path $Destination -Parent) ".$(Split-Path $Destination -Leaf).$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $stream = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($staged), [IO.FileMode]::CreateNew,
+            [Security.AccessControl.FileSystemRights]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough, $security)
+        try { $stream.Write($bytes, 0, $bytes.Length) }
+        finally { $stream.Dispose() }
+        if ($existing.Attributes -band [IO.FileAttributes]::ReadOnly) {
+            $existing.Attributes = $existing.Attributes -bxor [IO.FileAttributes]::ReadOnly
+        }
+        [IO.File]::Move($staged, $Destination, $true)
+    }
+    finally {
+        if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force }
+    }
+}
+
+# Returns why the workspace path is unsafe, or $null. Every existing folder on
+# the path must be a plain directory owned by an administrator or the installing
+# user. Only they may re-permission or take ownership of the workspace, and
+# only they may also delete or rename a folder above it or its entries.
+# -AllowMissing accepts a workspace that does not exist yet.
+# -RequireProvisionedAcl requires what setup writes: the workspace passes the
+# test for folders above it and does not inherit its DACL.
+function Get-AgentSandboxWorkspaceIssue {
+    param(
+        [string]$Path,
+        [string]$InstallerSid,
+        [switch]$AllowMissing,
+        [switch]$RequireProvisionedAcl
+    )
+
+    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $trustedSids = @($AgentSandboxWorkspaceAdminSids) + $InstallerSid
+    $missing = $false
+    for ($current = $fullPath; $current; $current = Split-Path -Path $current -Parent) {
+        # Only "not found" means missing; any other lookup error fails the check.
+        try { $attributes = [IO.File]::GetAttributes($current) }
+        catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            if (-not $AllowMissing) { return "$current does not exist." }
+            $missing = $true
+            continue
+        }
+        catch { return "Cannot inspect ${current}: $($_.Exception.Message)" }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+            return "$current is a link; the workspace must be a plain directory with no linked parent."
+        }
+        if (-not ($attributes -band [IO.FileAttributes]::Directory)) { return "$current is not a directory." }
+        try { $acl = Get-Acl -LiteralPath $current -ErrorAction Stop }
+        catch { return "Cannot read the permissions of ${current}: $($_.Exception.Message)" }
+        $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($ownerSid -notin $trustedSids) {
+            return "$current is owned by $ownerSid, not by an administrator or the installing user."
+        }
+        $rights = $AgentSandboxControlRights
+        if ($current -eq $fullPath -and -not $RequireProvisionedAcl) {
+            # Setup replaces the workspace's DACL, so earlier Modify grants are
+            # fine. An open handle that can change the DACL would keep that
+            # right after the reset.
+            $rights = [Security.AccessControl.FileSystemRights]'ChangePermissions, TakeOwnership'
+        }
+        elseif (-not (Split-Path -Path $current -Parent)) {
+            # A volume root cannot be deleted or renamed, so DELETE on it is harmless.
+            $rights = $rights -band -bnot [Security.AccessControl.FileSystemRights]::Delete
+        }
+        $issue = Get-AgentSandboxControlAceIssue -Acl $acl -TrustedSids $trustedSids -Path $current -Rights $rights
+        if ($issue) { return $issue }
+        if ($current -eq $fullPath -and $RequireProvisionedAcl -and -not $acl.AreAccessRulesProtected) {
+            return "$fullPath inherits permissions from its parent instead of the permissions setup writes."
+        }
+    }
+    return $null
+}
+
 # --- Derived values -----------------------------------------------------------
 function Get-AgentSandboxProxyJson {
     param([Collections.IDictionary]$Settings, [string]$StateRoot)
@@ -234,21 +377,17 @@ function Invoke-AgentSandboxProxy {
     finally { $process.Dispose() }
 }
 
-# Stop every inline instance in this installation, including the previous port
-# after config.json was edited. allowproxy owns and removes these runtime files.
-function Stop-AgentSandboxProxy {
+# Ends every proxy process started from $Exe, including one on a previous port.
+# Runs nothing and reads none of the launcher-writable runtime files, so it is
+# safe elevated. The proxy treats its leftover pid file as stale at next start.
+function Stop-AgentSandboxProxyProcess {
     param([string]$Exe)
 
-    $stateRoot = Split-Path $Exe -Parent
-    foreach ($pidFile in Get-ChildItem -LiteralPath $stateRoot -Filter 'allowproxy.inline-*.json.pid' -File) {
-        if ($pidFile.Name -notmatch '^allowproxy\.inline-(\d+)\.json\.pid$') { continue }
-        $port = [int]$Matches[1]
-        $runtimeConfig = Read-AgentSandboxConfig -Path ($pidFile.FullName -replace '\.pid$', '')
-        if ($runtimeConfig.port -ne $port) { throw "Proxy runtime port does not match $($pidFile.Name)." }
-        $json = $runtimeConfig | ConvertTo-Json -Depth 4 -Compress
-        Invoke-AgentSandboxProxy -Exe $Exe -Operation stop -ConfigJson $json
-        if ($LASTEXITCODE -ne 0) { throw 'Could not stop the network proxy.' }
-    }
+    $proxies = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Exe)) -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $Exe })
+    $proxies | Stop-Process -Force
+    $proxies | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    return $proxies.Count
 }
 
 # The network lock allows the local proxy plus the configured direct endpoints.
