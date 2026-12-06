@@ -168,7 +168,7 @@ Setup prompts for the workspace base (Enter accepts `C:\dev`), confirmation to
 reset an existing workspace, and optional managed-settings deployment. It
 installs and enrolls the broker-managed account without displaying its password.
 Use `-Update` with an existing protected workspace to keep the account and
-profile. Close active Agent Sandbox and other `launch-as` sessions first.
+profile. Close active Agent Sandbox sessions first.
 Setup backs up the config under Program Files, updates the installed tools and
 scripts, and applies the current network settings. Rerun `-Update` after a
 failure. See [Update an installation](../README.md#update-an-installation).

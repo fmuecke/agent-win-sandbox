@@ -136,7 +136,7 @@ $installCleanup = Get-ScriptSection -Source $source -StartMarker '# --- 1. ' -En
 
 # Exercise only installation orchestration; all host mutations are mocked.
 $setupAst = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$null)
-foreach ($name in 'Install-NetworkComponents', 'Update-AgentSandbox') {
+foreach ($name in 'Install-NetworkComponents', 'Test-LaunchAsUpgradeRequired', 'Update-AgentSandbox') {
     $definition = $setupAst.Find({
             param($node)
             $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -182,7 +182,9 @@ $installNetwork = Get-ScriptSection -Source $source -StartMarker '# --- 1c.' -En
     Write-Output 'PASS: proxy installation'
 }
 
-foreach ($case in 'complete', 'component failure', 'retry', 'legacy workspace root') {
+foreach ($case in 'complete', 'component failure', 'retry', 'legacy workspace root', 'busy legacy workspace',
+    'shared newer broker', 'shared older broker', 'owned newer broker', 'older broker with other accounts',
+    'unknown broker version', 'owned older broker') {
     & {
         $InstallRoot = 'C:\Program Files\fixture'
         $BootstrapRoot = Join-Path $InstallRoot 'bootstrap'
@@ -191,10 +193,16 @@ foreach ($case in 'complete', 'component failure', 'retry', 'legacy workspace ro
         $userSid = 'S-1-5-21-1-2-3-1002'
         $UserName = 'AgentSandbox'
         $Version = '1.0.1'
+        $LaunchAsVersion = 'v1.5.0'
+        $LaunchAsInstallRoot = 'C:\Program Files\launch-as'
+        $LaunchAsAdminExe = Join-Path $LaunchAsInstallRoot 'launch-as-admin.exe'
+        $LaunchAsExecutables = 'launch-as.exe', 'launch-as-admin.exe', 'launch-as-broker.exe', 'launch-as-conhost.exe'
+        $ownsBroker = $case -in 'owned newer broker', 'older broker with other accounts', 'owned older broker'
         $configFixture = Read-AgentSandboxConfig -Path (Join-Path $PSScriptRoot '..\config\agent-sandbox.json')
         $configFixture['setup'] = [ordered]@{
             userName = $UserName; proxyOwnerSid = $callingUserSid; provisionedWorkspace = $configFixture.workspace
-            appliedSettingsHash = 'previous'; networkLockApplied = $true; installedLaunchAs = $false
+            appliedSettingsHash = 'previous'; networkLockApplied = $true; installedLaunchAs = $ownsBroker
+            launchAsVersion = $LaunchAsVersion
         }
         if ($case -eq 'retry') {
             $configFixture.setup['updateInProgress'] = $true
@@ -212,7 +220,7 @@ foreach ($case in 'complete', 'component failure', 'retry', 'legacy workspace ro
         function Get-AgentSandboxWorkspaceIssue {
             param($Path, $InstallerSid, [switch]$RequireProvisionedAcl, $LegacySandboxSid)
             if (-not $RequireProvisionedAcl) { throw 'Update must require the protected workspace layout.' }
-            if ($case -eq 'legacy workspace root' -and -not $events.Contains('root')) {
+            if ($case -in 'legacy workspace root', 'busy legacy workspace' -and -not $events.Contains('root')) {
                 if (-not $LegacySandboxSid) { return 'Legacy root Modify grant.' }
                 if ($LegacySandboxSid -ne $userSid) { throw 'Migration must validate the current account SID.' }
             }
@@ -225,6 +233,37 @@ foreach ($case in 'complete', 'component failure', 'retry', 'legacy workspace ro
         function Get-LocalUser { [pscustomobject]@{ SID = [pscustomobject]@{ Value = $userSid } } }
         function Get-LocalGroupMember { }
         function Assert-SandboxIdle { $events.Add('idle') }
+        function Get-Process {
+            param([switch]$IncludeUserName)
+            if (-not $IncludeUserName) { throw 'Migration must check process owners.' }
+            $events.Add('process-check')
+            [pscustomobject]@{ UserName = "$([Environment]::MachineName)\AnotherUser" }
+            if ($case -eq 'busy legacy workspace') {
+                [pscustomobject]@{ UserName = "$([Environment]::MachineName)\$UserName" }
+            }
+        }
+        function Assert-LaunchAsInstallPaths {
+            param($InstallRoot, [switch]$RequireAll)
+            if ($InstallRoot -ne $LaunchAsInstallRoot -or -not $RequireAll) { throw 'Verify every installed broker path.' }
+        }
+        function Get-Item {
+            param($LiteralPath)
+            $version = switch ($case) {
+                { $_ -in 'shared newer broker', 'owned newer broker' } {
+                    if ($LiteralPath -like '*\launch-as-broker.exe') { '1.6.0' } else { '1.5.0' }
+                }
+                { $_ -in 'shared older broker', 'older broker with other accounts', 'owned older broker' } { '1.4.0' }
+                'unknown broker version' { '' }
+                default { '1.5.0' }
+            }
+            [pscustomobject]@{ VersionInfo = [pscustomobject]@{ ProductName = 'launch-as'; FileVersion = $version } }
+        }
+        function Get-LaunchAsAccounts {
+            param($AdminExe)
+            if ($AdminExe -ne $LaunchAsAdminExe) { throw 'Check enrollment using the installed admin executable.' }
+            $UserName
+            if ($case -eq 'older broker with other accounts') { 'AnotherUser' }
+        }
         function Stop-AgentSandboxProxyProcess { $events.Add('stop') }
         function Write-Step { }
         function Write-Host { }
@@ -249,10 +288,27 @@ foreach ($case in 'complete', 'component failure', 'retry', 'legacy workspace ro
 
         $errorMessage = $null
         try { Update-AgentSandbox } catch { $errorMessage = $_.Exception.Message }
+        $preflightError = switch ($case) {
+            { $_ -in 'shared newer broker', 'owned newer broker' } { 'newer than' }
+            { $_ -in 'shared older broker', 'older broker with other accounts' } { 'shared launch-as' }
+            'unknown broker version' { 'verify the version' }
+        }
+        if ($preflightError) {
+            if ($events.Count -ne 0 -or $errorMessage -notmatch $preflightError) {
+                throw "Broker preflight must refuse '$case' before changing the installation. Events: $events. Error: $errorMessage"
+            }
+            Write-Output "PASS: setup update $case"
+            return
+        }
         $expected = 'idle,backup,config,idle'
+        if ($case -in 'legacy workspace root', 'busy legacy workspace') { $expected += ',process-check' }
         if ($case -eq 'legacy workspace root') { $expected += ',root' }
-        $expected += ',scripts,stop,broker,network'
-        if ($case -ne 'component failure') { $expected += ',config,apply' }
+        if ($case -ne 'busy legacy workspace') {
+            $expected += ',scripts,stop'
+            if ($case -eq 'owned older broker') { $expected += ',broker' }
+            $expected += ',network'
+            if ($case -ne 'component failure') { $expected += ',config,apply' }
+        }
         if (($events -join ',') -ne $expected) { throw "Unexpected update order ($case): $events. $errorMessage" }
         if (-not $writes[0].setup.updateInProgress -or $writes[0].setup.Contains('appliedSettingsHash')) {
             throw 'Update must block launch before changing any components.'
@@ -260,10 +316,15 @@ foreach ($case in 'complete', 'component failure', 'retry', 'legacy workspace ro
         if ($case -eq 'component failure') {
             if ($errorMessage -ne 'Simulated component failure.' -or $writes.Count -ne 1) { throw 'A failed update must remain blocked.' }
         }
+        elseif ($case -eq 'busy legacy workspace') {
+            if ($errorMessage -notmatch 'Close all processes' -or $writes.Count -ne 1) {
+                throw 'Workspace migration must stop while a sandbox process is running.'
+            }
+        }
         else {
             $final = $writes[-1]
             if ($errorMessage -or $final.setup.updateInProgress -or $final.setup.version -ne $Version -or
-                $final.setup.installedLaunchAs -ne $false -or (Get-AgentSandboxSettingsHash -Config $final) -ne $originalSettings) {
+                $final.setup.installedLaunchAs -ne $ownsBroker -or (Get-AgentSandboxSettingsHash -Config $final) -ne $originalSettings) {
                 throw "Update changed user settings or ownership metadata: $errorMessage"
             }
         }

@@ -142,6 +142,8 @@ $LaunchAsAdminExe = Join-Path $LaunchAsInstallRoot 'launch-as-admin.exe'
 $LaunchAsVersion = 'v1.5.0'
 $LaunchAsDownloadUri = "https://github.com/fmuecke/launch-as/releases/download/$LaunchAsVersion/launch-as-$LaunchAsVersion-win64.zip"
 $LaunchAsSha256 = 'F8FF36BF5CC045FB3A2FC41A6E94C5AC53602A0A697067CE35110CC2B919DF32'
+$LaunchAsExecutables = 'launch-as.exe', 'launch-as-admin.exe', 'launch-as-broker.exe', 'launch-as-conhost.exe'
+$LaunchAsComponentFiles = $LaunchAsExecutables + 'conpty.dll', 'OpenConsole.exe'
 $WfpLockVersion = 'v0.10.0'
 $WfpLockUri = "https://github.com/fmuecke/wfp-lock/releases/download/$WfpLockVersion/wfp-lock-$WfpLockVersion-win64.zip"
 $WfpLockSha256 = 'B4A4E52FB92DDF6CE4E1AA97F713438388DCA0BA213C6077BE4DEB273BB207E8'
@@ -589,6 +591,67 @@ function Install-ClaudeManagedSettings {
     Write-Host "  substituted `$SANDBOXDIR with $agentSandboxPath" -ForegroundColor Green
     Write-Host '  locked policy file: Administrators/SYSTEM full, Users read' -ForegroundColor Green
 }
+function Assert-LaunchAsInstallPaths {
+    param([string]$InstallRoot, [switch]$RequireAll)
+
+    if ($RequireAll -or (Get-Item -LiteralPath $InstallRoot -Force -ErrorAction SilentlyContinue)) {
+        $issue = Get-AgentSandboxAdminItemIssue -Path $InstallRoot
+        if ($issue) { throw "Refusing to use launch-as files: $issue" }
+        foreach ($name in $LaunchAsComponentFiles) {
+            $path = Join-Path $InstallRoot $name
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if (-not $item) {
+                if ($RequireAll) { throw "Required launch-as file is missing: $path" }
+                continue
+            }
+            if ($item.LinkType) { throw "Refusing to use linked launch-as file: $path" }
+            $issue = Get-AgentSandboxAdminItemIssue -Path $path -File
+            if ($issue) { throw "Refusing to use launch-as files: $issue" }
+        }
+    }
+}
+
+function Get-LaunchAsAccounts {
+    param([string]$AdminExe)
+
+    $accounts = @(& $AdminExe list)
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not list launch-as broker accounts (exit code $LASTEXITCODE)."
+    }
+    return $accounts
+}
+
+function Test-LaunchAsUpgradeRequired {
+    param([bool]$OwnedBySetup)
+
+    # A separate broker installation can change these files without updating config.json.
+    Assert-LaunchAsInstallPaths -InstallRoot $LaunchAsInstallRoot -RequireAll
+    $targetVersion = [version]$LaunchAsVersion.TrimStart('v')
+    $upgradeRequired = $false
+    foreach ($name in $LaunchAsExecutables) {
+        $path = Join-Path $LaunchAsInstallRoot $name
+        $versionInfo = (Get-Item -LiteralPath $path).VersionInfo
+        $installedVersion = $null
+        if ($versionInfo.ProductName -ne 'launch-as' -or
+            -not [version]::TryParse($versionInfo.FileVersion, [ref]$installedVersion)) {
+            throw "Cannot verify the version of $path. Update the broker separately before running Setup -Update."
+        }
+        if ($installedVersion -gt $targetVersion) {
+            throw "$name is v$installedVersion, newer than this Setup's $LaunchAsVersion. Use a Setup release that supports the installed broker."
+        }
+        if ($installedVersion -lt $targetVersion) { $upgradeRequired = $true }
+    }
+
+    $accounts = @(Get-LaunchAsAccounts -AdminExe $LaunchAsAdminExe)
+    if ($UserName -notin $accounts) {
+        throw "'$UserName' is no longer enrolled in launch-as. Restore its broker enrollment before updating."
+    }
+    if ($upgradeRequired -and (-not $OwnedBySetup -or $accounts.Count -ne 1)) {
+        throw "This Setup requires launch-as $LaunchAsVersion. Update the shared launch-as broker separately before running Setup -Update."
+    }
+    return $upgradeRequired
+}
+
 function Install-LaunchAs {
     param(
         [string]$InstallRoot,
@@ -597,19 +660,7 @@ function Install-LaunchAs {
         [switch]$PreserveAccount
     )
 
-    $componentFiles = 'launch-as.exe', 'launch-as-admin.exe', 'launch-as-broker.exe', 'launch-as-conhost.exe', 'conpty.dll', 'OpenConsole.exe'
-    if (Get-Item -LiteralPath $InstallRoot -Force -ErrorAction SilentlyContinue) {
-        $issue = Get-AgentSandboxAdminItemIssue -Path $InstallRoot
-        if ($issue) { throw "Refusing to replace launch-as files: $issue" }
-        foreach ($name in $componentFiles) {
-            $path = Join-Path $InstallRoot $name
-            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-            if (-not $item) { continue }
-            if ($item.LinkType) { throw "Refusing to replace linked launch-as file: $path" }
-            $issue = Get-AgentSandboxAdminItemIssue -Path $path -File
-            if ($issue) { throw "Refusing to replace launch-as files: $issue" }
-        }
-    }
+    Assert-LaunchAsInstallPaths -InstallRoot $InstallRoot
 
     $tempRoot = Join-Path $env:TEMP ("agent-win-sandbox-launch-as-" + [guid]::NewGuid().ToString('N'))
     $archivePath = Join-Path $tempRoot 'launch-as.zip'
@@ -626,7 +677,7 @@ function Install-LaunchAs {
 
         Expand-Archive -LiteralPath $archivePath -DestinationPath $extractPath -Force
         $releaseFiles = @{}
-        foreach ($name in $componentFiles) {
+        foreach ($name in $LaunchAsComponentFiles) {
             $matches = @(Get-ChildItem -LiteralPath $extractPath -Filter $name -File -Recurse)
             if ($matches.Count -ne 1) {
                 throw "Expected exactly one $name in the release archive; found $($matches.Count)."
@@ -651,10 +702,7 @@ function Install-LaunchAs {
             }
         }
 
-        $enrolledAccounts = @(& $releaseFiles['launch-as-admin.exe'].FullName list)
-        if ($LASTEXITCODE -ne 0) {
-            throw "Could not list launch-as broker accounts (exit code $LASTEXITCODE)."
-        }
+        $enrolledAccounts = @(Get-LaunchAsAccounts -AdminExe $releaseFiles['launch-as-admin.exe'].FullName)
         if ($UserName -notin $enrolledAccounts) {
             if ($PreserveAccount) { throw "'$UserName' is no longer enrolled in launch-as. The Windows account was kept." }
             & $releaseFiles['launch-as-admin.exe'].FullName create --takeover $UserName --force
@@ -829,6 +877,7 @@ function Update-AgentSandbox {
     }
     if (-not $workspaceIssue) { $workspaceIssue = Get-InstallerSourceOverlap -Workspace $settings.workspace -Source $PSScriptRoot }
     if ($workspaceIssue) { throw "Refusing to update: $workspaceIssue" }
+    $upgradeLaunchAs = Test-LaunchAsUpgradeRequired -OwnedBySetup:($setup['installedLaunchAs'] -eq $true)
     Assert-SandboxIdle -SandboxSid $sandboxSid
 
     $backup = Join-Path $InstallRoot "config.backup-$([guid]::NewGuid().ToString('N')).json"
@@ -857,9 +906,11 @@ function Update-AgentSandbox {
     Install-LaunchScripts
 
     $null = Stop-AgentSandboxProxyProcess -Exe $AllowProxyExe
-    Write-Step "Updating launch-as to $LaunchAsVersion"
-    Install-LaunchAs -InstallRoot $LaunchAsInstallRoot -DownloadUri $LaunchAsDownloadUri `
-        -ExpectedSha256 $LaunchAsSha256 -PreserveAccount
+    if ($upgradeLaunchAs) {
+        Write-Step "Updating launch-as to $LaunchAsVersion"
+        Install-LaunchAs -InstallRoot $LaunchAsInstallRoot -DownloadUri $LaunchAsDownloadUri `
+            -ExpectedSha256 $LaunchAsSha256 -PreserveAccount
+    }
     if ((Get-LocalUser -Name $UserName).SID.Value -ne $sandboxSid) {
         throw "The SID of '$UserName' changed during the update."
     }

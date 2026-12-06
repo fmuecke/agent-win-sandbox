@@ -102,13 +102,15 @@ The launcher starts the proxy under the launcher account. Setup enrolls `AgentSa
 
 ## Update an installation
 
-Close your Agent Sandbox terminals and any other sessions using the shared `launch-as` broker. Run Setup from a trusted copy under the same Windows account that originally installed Agent Sandbox:
+Close your Agent Sandbox terminals. Run Setup from a trusted copy under the same Windows account that originally installed Agent Sandbox:
 
 ```powershell
 .\Setup-AgentSandbox.ps1 -Update
 ```
 
-The update replaces the installed scripts and the pinned `launch-as`, `wfp-lock`, and `allowproxy` components. It keeps the sandbox account, profile, workspace, and current settings. It backs up `config.json` as `config.backup-*.json` in `C:\Program Files\agent-win-sandbox` before it replaces any components and prints the backup path. If an update fails, rerun the same command. The launcher refuses to start until the components are updated and the settings are applied and verified.
+The update replaces the installed scripts, `wfp-lock`, and `allowproxy`. It reuses `launch-as` at the pinned version and can upgrade an older broker that Setup installed and only `AgentSandbox` uses. Manage shared brokers separately. If the installed broker is newer than the pin, use a Setup release that supports it.
+
+The update keeps the sandbox account, profile, workspace, and current settings. It backs up `config.json` as `config.backup-*.json` in `C:\Program Files\agent-win-sandbox` before replacing components and prints the backup path. To retry a failed update, resolve the reported error and rerun `-Update`. The launcher refuses to start until the components are updated and the settings are applied and verified. Wait for Setup to exit before running `Apply-Config.ps1` separately.
 
 If the sandbox account has the older inheritable Modify grant on the workspace root, the update migrates the root ACL. Files and subdirectories keep their existing permissions.
 Component directories are not added to `PATH`.
