@@ -28,7 +28,9 @@ Git log.
 - Changed: Exposure checker R-DESKTOP also probes keyboard hooks and
   clipboard reads, without capturing input or data.
 - Changed: Exposure checker skips junctions whose target it already checked.
-- Changed: Scripts do auto-elevate and stay open for result inspection
+- Changed: Setup, Apply-Config and removal request administrator elevation when
+  needed. The new window pauses after errors. Setup and removal also pause
+  on success.
 
 ## 1.0.0 - 2026-10-20
 

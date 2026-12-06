@@ -799,7 +799,7 @@ Protect-AdminDirectory -Path $InstallRoot
 Protect-AdminDirectory -Path $BootstrapRoot
 Install-AgentSandboxProtectedFile -Destination $ConfigFunctionsScript -Source $ConfigFunctionsSource -UsersRights 'RX'
 Install-AgentSandboxProtectedFile -Destination $RemoveScript -Source $RemoveSource -UsersRights 'RX'
-Write-Host "  cleanup script for elevated PowerShell 7: $RemoveScript" -ForegroundColor Green
+Write-Host "  cleanup script for PowerShell 7: $RemoveScript" -ForegroundColor Green
 
 # Record setup state before installing components so cleanup knows what to undo.
 $config = Merge-AgentSandboxSettings -Base $settings -Override @{

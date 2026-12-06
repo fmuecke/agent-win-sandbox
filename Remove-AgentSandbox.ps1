@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Part of agent-win-sandbox: https://github.com/fmuecke/agent-win-sandbox
 
-#Requires -RunAsAdministrator
 #Requires -Version 7.0
 <#
 .SYNOPSIS
@@ -15,6 +14,9 @@
     Program Files\agent-win-sandbox, including the network executables,
     and the Public Desktop shortcut. It also uninstalls launch-as when no other
     broker accounts remain.
+
+    Requests administrator elevation when needed and keeps the new window
+    open for result review.
 
     It deliberately does NOT delete or modify the shared sandbox workspace
     directory. Delete the workspace manually if it is no longer needed.
@@ -33,13 +35,84 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$Force,
-    [switch]$NetworkLockRemoved
+    [switch]$NetworkLockRemoved,
+    [Parameter(DontShow)][switch]$KeepWindowOpen # set by the elevation relaunch
 )
 
 $ErrorActionPreference = 'Stop'
 
-$UserName = 'AgentSandbox'   # baked in; not configurable
+# --- Elevation ---------------------------------------------------------------
+function Wait-WindowClose {
+    param([Parameter(Mandatory)][string]$Message, [string]$Color = 'Cyan')
+
+    if (-not $KeepWindowOpen) { return }
+    Write-Host $Message -ForegroundColor $Color
+    $null = Read-Host
+}
+
+trap {
+    if (-not $KeepWindowOpen) { break }
+    Write-Host ($_ | Out-String) -ForegroundColor Red
+    Wait-WindowClose -Message 'Removal failed. Press Enter to close this window.' -Color Red
+    exit 1
+}
+
+function Test-Administrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# A caller started in the installation can hold both working directories there.
+function Leave-InstallDirectory {
+    param([string]$Path)
+
+    $installPrefix = "$($Path.TrimEnd('\'))\"
+    $parent = Split-Path $Path -Parent
+    $location = Get-Location
+    if ($location.Provider.Name -eq 'FileSystem' -and
+        "$($location.ProviderPath.TrimEnd('\'))\".StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        Set-Location -LiteralPath $parent
+    }
+    $workingDirectory = [Environment]::CurrentDirectory
+    if ("$($workingDirectory.TrimEnd('\'))\".StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        [Environment]::CurrentDirectory = $parent
+    }
+}
+
 $InstallRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'agent-win-sandbox'    # baked in; not configurable
+if (-not (Test-Administrator)) {
+    $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -KeepWindowOpen"
+    foreach ($name in 'Force', 'NetworkLockRemoved', 'WhatIf', 'Confirm') {
+        if ($PSBoundParameters.ContainsKey($name)) {
+            $value = if ($PSBoundParameters[$name]) { '$true' } else { '$false' }
+            $arguments += " -${name}:$value"
+        }
+    }
+    if ($WhatIfPreference -and -not $PSBoundParameters.ContainsKey('WhatIf')) { $arguments += ' -WhatIf' }
+    $powerShell = Join-Path $PSHOME 'pwsh.exe'
+    if (-not (Test-Path -LiteralPath $powerShell -PathType Leaf)) {
+        throw "PowerShell 7 executable not found at $powerShell."
+    }
+    # The waiting parent must release its working directory before the elevated
+    # child can delete it. Preview and confirmation apply to the child only.
+    if (-not $WhatIfPreference) { Leave-InstallDirectory -Path $InstallRoot }
+    $process = Start-Process -FilePath $powerShell `
+        -ArgumentList $arguments -Verb RunAs -Wait -PassThru -WhatIf:$false -Confirm:$false
+    $exitCode = $process.ExitCode
+    if ($exitCode -eq 0) {
+        Write-Host 'Elevated removal completed successfully (exit code 0).' -ForegroundColor Green
+    }
+    elseif ($exitCode -eq 1223) {
+        Write-Host 'Elevated removal was cancelled (exit code 1223).' -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "Elevated removal failed (exit code $exitCode). See the elevated window for details." -ForegroundColor Red
+    }
+    exit $exitCode
+}
+
+$UserName = 'AgentSandbox'   # baked in; not configurable
 $ConfigFile = Join-Path $InstallRoot 'config.json'
 $LaunchAsAdminExe = Join-Path (Join-Path $env:ProgramFiles 'launch-as') 'launch-as-admin.exe'
 $LaunchAsVersion = 'v1.5.0'
@@ -124,7 +197,7 @@ function Stop-IfLegacyInstallationPresent {
     }
 
     if ($installedVersion -notin $SupportedLaunchAsVersions) {
-        throw "Agent Sandbox uses launch-as '$installedVersion'. This removal script supports only launch-as $LaunchAsVersion and will not alter it. Uninstall the matching earlier Agent Sandbox version first."
+        throw "Installed Agent Sandbox uses launch-as '$installedVersion'. This removal script supports only launch-as $LaunchAsVersion and will not alter it. Uninstall the matching earlier Agent Sandbox version first."
     }
 }
 
@@ -311,6 +384,7 @@ function Remove-LaunchAsInstallation {
 if ($profile -and $profile.Loaded) {
     Write-Host "Cannot remove '$UserName' while its profile is loaded: $($profile.LocalPath)" -ForegroundColor Red
     Write-Host 'Close all Agent Sandbox terminals and retry.' -ForegroundColor Yellow
+    Wait-WindowClose -Message 'Press Enter to close this window.' -Color Yellow
     exit 1
 }
 
@@ -341,6 +415,7 @@ if (-not $Force -and -not $WhatIfPreference) {
     $answer = Read-Host "Type REMOVE to continue"
     if ($answer -ne 'REMOVE') {
         Write-Host 'Cancelled.' -ForegroundColor Yellow
+        Wait-WindowClose -Message 'Press Enter to close this window.' -Color Yellow
         exit 1
     }
 }
@@ -429,18 +504,7 @@ elseif (Test-Path $InstallRoot) {
             ((Get-Item -LiteralPath $InstallRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Refusing to remove an unexpected or linked Program Files directory: $InstallRoot"
         }
-        # A shell started in the installation can hold both working directories there.
-        $installPrefix = "$($InstallRoot.TrimEnd('\'))\"
-        $parent = Split-Path $InstallRoot -Parent
-        $location = Get-Location
-        if ($location.Provider.Name -eq 'FileSystem' -and
-            "$($location.ProviderPath.TrimEnd('\'))\".StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-            Set-Location -LiteralPath $parent
-        }
-        $workingDirectory = [Environment]::CurrentDirectory
-        if ("$($workingDirectory.TrimEnd('\'))\".StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-            [Environment]::CurrentDirectory = $parent
-        }
+        Leave-InstallDirectory -Path $InstallRoot
         Remove-Item -LiteralPath $InstallRoot -Recurse -Force
         Write-Removed $InstallRoot
     }
@@ -452,6 +516,7 @@ else {
 # --- 8. Done ------------------------------------------------------------------
 if ($KeepForRetry) {
     Write-Warning "Removal incomplete: '$UserName' still exists. Run removal again to finish."
+    Wait-WindowClose -Message 'Press Enter to close this window.' -Color Yellow
     exit 1
 }
 Write-Step "Removal complete"
@@ -470,3 +535,4 @@ Delete that directory manually if it is no longer needed. It is a shared working
 area, so this script leaves its contents and ACLs for human review.
 
 "@
+Wait-WindowClose -Message 'Press Enter to close this window.'

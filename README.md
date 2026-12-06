@@ -196,7 +196,7 @@ The pane becomes the `AgentSandbox` console; run `claude`, `copilot`, or `devshe
 
 ## Removal
 
-From an elevated PowerShell 7 session, run the installed removal script:
+Run the installed removal script from PowerShell 7. It requests administrator elevation when needed and keeps the new window open for review.
 
 ```powershell
 & 'C:\Program Files\agent-win-sandbox\Remove-AgentSandbox.ps1'
