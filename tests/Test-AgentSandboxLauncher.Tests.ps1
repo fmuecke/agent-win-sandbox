@@ -4,7 +4,7 @@
 
 #Requires -Version 7.0
 
-# Load only the ACL check. Never launch a session or change filesystem ACLs.
+# Check launcher ACL decisions and demo packaging without starting a session.
 $ErrorActionPreference = 'Stop'
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '..\Start-AgentSandbox.ps1'), [ref]$null, [ref]$null)
@@ -44,4 +44,34 @@ foreach ($case in @(
         throw "$($case.Name): unexpected ACL result: $issue"
     }
     Write-Output "PASS: $($case.Name)"
+}
+
+$demoOutput = Join-Path ([IO.Path]::GetTempPath()) ('agent-sandbox-demo-test-' + [guid]::NewGuid().ToString('N'))
+try {
+    $runner = Join-Path $PSScriptRoot '..\Run-Demo.ps1'
+    & (Join-Path $PSHOME 'pwsh.exe') -NoLogo -NoProfile -NonInteractive -File $runner -PrepareOnly -OutputDirectory $demoOutput
+    if ($LASTEXITCODE -ne 0) { throw 'Demo preparation failed.' }
+    $files = @(Get-ChildItem -LiteralPath $demoOutput -Filter 'AgentSandbox-Demo.wsb' -File -Recurse)
+    if ($files.Count -ne 1) { throw 'Demo must produce one Windows Sandbox configuration.' }
+    $demo = [xml](Get-Content -LiteralPath $files[0].FullName -Raw)
+    $mappings = @($demo.Configuration.MappedFolders.MappedFolder)
+    if ($mappings.Count -ne 2) { throw 'Expected a demo payload and a PowerShell runtime mapping.' }
+    foreach ($mapping in $mappings) {
+        if ($mapping.ReadOnly -ne 'true' -or
+            -not $mapping.SandboxFolder.StartsWith('C:\Program Files\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Read-only demo mappings must be inside a tree the broker already permits.'
+        }
+    }
+    $payload = $mappings[0]
+    $bootstrap = 'Initialize-AgentSandboxDemo.ps1'
+    $guestBootstrap = '"{0}\{1}"' -f $payload.SandboxFolder, $bootstrap
+    if (-not (Test-Path -LiteralPath (Join-Path $payload.HostFolder $bootstrap) -PathType Leaf) -or
+        -not $demo.Configuration.LogonCommand.Command.Contains($guestBootstrap) -or
+        $payload.HostFolder -eq $files[0].DirectoryName) {
+        throw 'Demo must run the mapped bootstrap and keep the host configuration outside the payload share.'
+    }
+    Write-Output 'PASS: demo maps its read-only payloads within Program Files'
+}
+finally {
+    if ([IO.Directory]::Exists($demoOutput)) { Remove-Item -LiteralPath $demoOutput -Recurse -Force }
 }

@@ -49,14 +49,18 @@ if (-not $PrepareOnly) {
 
 # --- Read-only demo inputs ----------------------------------------------------
 $runDirectory = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) ([guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $runDirectory -Force | Out-Null
-& (Join-Path $PSScriptRoot 'Package-Release.ps1') -OutputDirectory $runDirectory
-$archive = @(Get-ChildItem -LiteralPath $runDirectory -Filter 'agent-win-sandbox-v*.zip' -File)
+$payloadDirectory = Join-Path $runDirectory 'payload'
+& (Join-Path $PSScriptRoot 'Package-Release.ps1') -OutputDirectory $payloadDirectory
+$archive = @(Get-ChildItem -LiteralPath $payloadDirectory -Filter 'agent-win-sandbox-v*.zip' -File)
 if ($archive.Count -ne 1) { throw 'Expected exactly one Agent Sandbox demo package.' }
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bootstrap\Initialize-AgentSandboxDemo.ps1') -Destination $runDirectory
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bootstrap\Initialize-AgentSandboxDemo.ps1') -Destination $payloadDirectory
 
-$guestCommand = 'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "C:\AgentSandboxDemoSource\Initialize-AgentSandboxDemo.ps1" -ArchiveName "{0}" -ProxyPort {1}' -f $archive[0].Name, $ProxyPort
-$hostSourceXml = [Security.SecurityElement]::Escape($runDirectory)
+# The broker must set temporary deny ACLs outside its allowed trees. Windows
+# Sandbox's read-only mappings do not allow that, so map them under Program Files.
+$guestSource = 'C:\Program Files\AgentSandboxDemoSource'
+$guestPowerShell = 'C:\Program Files\AgentSandboxDemoPowerShell'
+$guestCommand = 'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "{0}\Initialize-AgentSandboxDemo.ps1" -ArchiveName "{1}" -ProxyPort {2}' -f $guestSource, $archive[0].Name, $ProxyPort
+$hostSourceXml = [Security.SecurityElement]::Escape($payloadDirectory)
 $hostPowerShellXml = [Security.SecurityElement]::Escape($pwshRoot)
 $guestCommandXml = [Security.SecurityElement]::Escape($guestCommand)
 $configurationPath = Join-Path $runDirectory 'AgentSandbox-Demo.wsb'
@@ -72,12 +76,12 @@ $configurationPath = Join-Path $runDirectory 'AgentSandbox-Demo.wsb'
     <MappedFolders>
         <MappedFolder>
             <HostFolder>$hostSourceXml</HostFolder>
-            <SandboxFolder>C:\AgentSandboxDemoSource</SandboxFolder>
+            <SandboxFolder>$guestSource</SandboxFolder>
             <ReadOnly>true</ReadOnly>
         </MappedFolder>
         <MappedFolder>
             <HostFolder>$hostPowerShellXml</HostFolder>
-            <SandboxFolder>C:\AgentSandboxDemoPowerShell</SandboxFolder>
+            <SandboxFolder>$guestPowerShell</SandboxFolder>
             <ReadOnly>true</ReadOnly>
         </MappedFolder>
     </MappedFolders>

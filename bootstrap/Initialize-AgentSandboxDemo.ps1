@@ -23,7 +23,8 @@ try {
     # Copy the read-only mapped runtime into the guest's protected tool location.
     $pwshRoot = Join-Path $env:ProgramFiles 'PowerShell\7'
     New-Item -ItemType Directory -Path $pwshRoot -Force | Out-Null
-    Copy-Item -Path 'C:\AgentSandboxDemoPowerShell\*' -Destination $pwshRoot -Recurse -Force
+    $pwshSource = Join-Path $env:ProgramFiles 'AgentSandboxDemoPowerShell'
+    Copy-Item -Path (Join-Path $pwshSource '*') -Destination $pwshRoot -Recurse -Force
     $pwsh = Join-Path $pwshRoot 'pwsh.exe'
     $setupRoot = Join-Path $env:ProgramFiles 'AgentSandboxDemo'
     Expand-Archive -LiteralPath (Join-Path $PSScriptRoot $ArchiveName) -DestinationPath $setupRoot
