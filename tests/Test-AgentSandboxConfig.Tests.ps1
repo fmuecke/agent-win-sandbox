@@ -238,7 +238,7 @@ try {
         $checkerAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..\Test-AgentSandboxExposure.ps1'), [ref]$null, [ref]$null)
         Set-Content -LiteralPath (Join-Path $fixtureInstallRoot 'Test-AgentSandboxExposure.ps1') -Value ($checkerAst.ParamBlock.Extent.Text + @'
 
-[pscustomobject]@{ AllowedPath = @($AllowedPath); Brief = [bool]$Brief; SkipCheck = @($SkipCheck) }
+[pscustomobject]@{ AllowedPath = @($AllowedPath); Brief = [bool]$Brief; Markdown = [bool]$Markdown; SkipCheck = @($SkipCheck) }
 '@)
         $expectedInstallRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'agent-win-sandbox'
         function Join-Path {
@@ -247,9 +247,9 @@ try {
             Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath
         }
         $defaults = @('D:\Agent Work', [Environment]::GetFolderPath('UserProfile'))
-        $actual = & $wrapper -Brief -SkipCheck NETWORK, DESKTOP
+        $actual = & $wrapper -Brief -Markdown -SkipCheck NETWORK, DESKTOP
         if (($actual.AllowedPath -join '|') -ne ($defaults -join '|') -or
-            -not $actual.Brief -or ($actual.SkipCheck -join ',') -ne 'NETWORK,DESKTOP') {
+            -not $actual.Brief -or -not $actual.Markdown -or ($actual.SkipCheck -join ',') -ne 'NETWORK,DESKTOP') {
             throw 'Exposure shortcut must supply the workspace and profile, and forward other options.'
         }
         $actual = & $wrapper -allowedpath 'E:\Extra Work', 'F:\More Work'

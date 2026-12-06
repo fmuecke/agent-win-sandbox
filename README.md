@@ -175,6 +175,7 @@ sandbox-help   # Show these commands
 `copilot` downloads GitHub's latest Windows x64 release into `~\.local\bin` and verifies it against the release's `SHA256SUMS.txt`. No npm or WinGet is used.
 `sandbox-exposure` reports the access currently available to the session; the checker itself does not enforce isolation.
 `sandbox-exposure` always passes the configured workspace and sandbox user profile as allowed paths; explicit `-AllowedPath` values are added to them. The standalone checker reads no sandbox configuration: `& 'C:\Program Files\agent-win-sandbox\Test-AgentSandboxExposure.ps1' -AllowedPath 'C:\AgentSandbox','C:\Users\AgentSandbox'`.
+The checker saves `assessment-<timestamp>.json` under `AppData\Local\agent-win-sandbox\Reports` in the current Windows account's profile and prints the full path last. Use `-Markdown` to also save a `.md` report in that directory. Reports created by the sandbox account remain accessible to that account.
 
 On first Copilot launch, enter a user-owned fine-grained PAT with `Copilot Requests` as its only added permission and minimal repository access.
 The wrapper stores it as the sandbox user's persistent `COPILOT_GITHUB_TOKEN`. Every process running as `AgentSandbox` can read it; scope and expire it accordingly.

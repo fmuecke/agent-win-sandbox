@@ -97,6 +97,25 @@ function Assert-Equal {
     if ($Actual -ne $Expected) { throw "Expected '$Expected', got '$Actual'." }
 }
 
+function New-ReportTestChecker {
+    param([string]$ProfilePath)
+
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $sid = $identity.User }
+    finally { $identity.Dispose() }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($ProfilePath), $acl)
+
+    # Use a disposable profile for the real entry point, including its ACL checks.
+    $lookup = "[Environment]::GetFolderPath('UserProfile')"
+    if (-not $source.Contains($lookup)) { throw 'Could not substitute the report test profile.' }
+    $checker = Join-Path $script:WorkspacePath 'checker.ps1'
+    [IO.File]::WriteAllText($checker, $source.Replace($lookup, "'$($ProfilePath.Replace("'", "''"))'"))
+    return $checker.Replace("'", "''")
+}
+
 function New-PathAccessFixture {
     param([string]$Path, [string]$Read = 'denied', [string]$Write = 'denied')
     [pscustomobject]@{
@@ -374,8 +393,35 @@ try {
         Assert-Equal $captured.ToString().Contains('synthetic-diagnostic-token') $false
         $captured.Dispose()
     }
+    Test-Case 'Publishing a report preserves an existing report' {
+        $path = Join-Path $script:WorkspacePath 'assessment-existing.json'
+        [IO.File]::WriteAllText($path, 'existing')
+        $refused = $false
+        try { Write-AssessmentReport -Path $path -Content 'replacement' }
+        catch [IO.IOException] { $refused = $true }
+        Assert-Equal $refused $true
+        Assert-Equal ([IO.File]::ReadAllText($path)) 'existing'
+        Assert-Equal @(Get-ChildItem -LiteralPath $script:WorkspacePath -Force).Count 1
+    }
+    Test-Case 'A writable profile is refused before a report directory is created' {
+        $acl = Get-Acl -LiteralPath $script:WorkspacePath
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $acl.SetOwner($identity.User) }
+        finally { $identity.Dispose() }
+        $everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone, 'Write', 'Allow'))
+        function Get-Acl { $acl }
+
+        $refused = $false
+        try { $null = Get-ReportDirectory -ProfilePath $script:WorkspacePath }
+        catch { $refused = $_.Exception.Message -like '*writable by another account or group*' }
+        Assert-Equal $refused $true
+        Assert-Equal (Test-Path -LiteralPath (Join-Path $script:WorkspacePath 'AppData')) $false
+    }
     Test-Case 'JSON entry point saves its report and prints the filename last' {
-        $scriptPath = (Join-Path $PSScriptRoot '..\Test-AgentSandboxExposure.ps1').Replace("'", "''")
+        $profilePath = Join-Path $script:WorkspacePath 'report-profile'
+        $scriptPath = New-ReportTestChecker -ProfilePath $profilePath
+        $reportDirectory = Join-Path $profilePath 'AppData\Local\agent-win-sandbox\Reports'
         $workspace = $script:WorkspacePath.Replace("'", "''")
         $areas = ($AllCheckAreas | ForEach-Object { "'$_'" }) -join ','
         $command = "& '$scriptPath' -Json -Workspace '$workspace' -SkipCheck @($areas)"
@@ -396,9 +442,11 @@ try {
             $jsonPath = $lines[-1]
             $report = ($lines[0..($lines.Count - 2)] -join [Environment]::NewLine) | ConvertFrom-Json
             $null = $stderr.GetAwaiter().GetResult()
-            Assert-Equal (Split-Path -Parent $jsonPath) $script:WorkspacePath
+            Assert-Equal (Split-Path -Parent $jsonPath) $reportDirectory
             Assert-Equal (Test-Path -LiteralPath $jsonPath -PathType Leaf) $true
-            Assert-Equal @(Get-ChildItem -LiteralPath $script:WorkspacePath -Filter 'assessment-*.md').Count 0
+            Assert-Equal (Get-Acl -LiteralPath $reportDirectory).AreAccessRulesProtected $true
+            Assert-Equal @(Get-ChildItem -LiteralPath $reportDirectory -Filter 'assessment-*.md').Count 0
+            Assert-Equal @(Get-ChildItem -LiteralPath $script:WorkspacePath -Filter 'assessment-*').Count 0
             Assert-Equal ((Get-Content -LiteralPath $jsonPath -Raw | ConvertFrom-Json).schemaVersion) $SchemaVersion
             Assert-Equal $report.schemaVersion $SchemaVersion
             Assert-Equal $report.scope.checksEvaluated.Count 0
@@ -408,12 +456,12 @@ try {
         finally { $process.Dispose() }
     }
     Test-Case 'Human entry point prints the saved JSON filename last' {
-        $scriptPath = (Join-Path $PSScriptRoot '..\Test-AgentSandboxExposure.ps1').Replace("'", "''")
+        $profilePath = Join-Path $script:WorkspacePath 'report-profile'
+        $scriptPath = New-ReportTestChecker -ProfilePath $profilePath
+        $reportDirectory = Join-Path $profilePath 'AppData\Local\agent-win-sandbox\Reports'
         $workspace = $script:WorkspacePath.Replace("'", "''")
-        $outputDirectory = Join-Path $script:WorkspacePath 'reports'
-        New-Item -ItemType Directory -Path $outputDirectory | Out-Null
         $areas = ($AllCheckAreas | ForEach-Object { "'$_'" }) -join ','
-        $command = "& '$scriptPath' -Brief -Workspace '$workspace' -SkipCheck @($areas) -OutputDirectory '$($outputDirectory.Replace("'", "''"))'"
+        $command = "& '$scriptPath' -Brief -Workspace '$workspace' -SkipCheck @($areas) -Markdown"
         $startInfo = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
@@ -430,9 +478,9 @@ try {
             $jsonPath = $lines[-1]
             $null = $stderr.GetAwaiter().GetResult()
             Assert-Equal ($lines[0] -match 'Agent sandbox exposure checker') $true
-            Assert-Equal (Split-Path -Parent $jsonPath) $outputDirectory
+            Assert-Equal (Split-Path -Parent $jsonPath) $reportDirectory
             Assert-Equal (Test-Path -LiteralPath $jsonPath -PathType Leaf) $true
-            Assert-Equal @(Get-ChildItem -LiteralPath $outputDirectory -Filter 'assessment-*.md').Count 1
+            Assert-Equal (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($jsonPath, '.md')) -PathType Leaf) $true
             Assert-Equal ((Get-Content -LiteralPath $jsonPath -Raw | ConvertFrom-Json).schemaVersion) $SchemaVersion
         }
         finally { $process.Dispose() }

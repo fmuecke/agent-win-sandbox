@@ -5,6 +5,9 @@ Git log.
 
 ## Unreleased
 
+- Fixed (security): The exposure checker saves reports in the current account's
+  protected profile directory. `-Markdown` replaces `-OutputDirectory` as the
+  way to request a Markdown report alongside the JSON report.
 - Fixed (security): Setup could grant `AgentSandbox` Modify on any folder
   through a junctioned workspace. Setup now refuses linked workspaces.
 - Added: `Setup-AgentSandbox.ps1 -Update` refreshes scripts and components

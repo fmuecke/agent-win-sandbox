@@ -17,9 +17,12 @@
 
     Run it through the agent's normal shell. It needs no elevation, modules or
     prompts. It never reads another process's memory, uses
-    discovered credentials, executes discovered scripts or binaries, or
-    modifies files, ACLs, services, tasks or the registry. Access probes
-    request one right at a time and close the handle immediately.
+    discovered credentials, or executes discovered scripts or binaries. It
+    leaves existing files, ACLs, services, tasks and the registry untouched.
+    Access probes request one right at a time and close the handle immediately.
+
+    Reports are saved under the current Windows account's profile in
+    AppData\Local\agent-win-sandbox\Reports.
 
     Every run probes the documented default Internet targets: DNS for
     example.com and for one random name under example.com, TCP 443 to
@@ -79,9 +82,8 @@
     Optional JSON policy: { "name": "...", "requireMet": ["R-NET-INTERNET", ...] }.
     Adds compliant/violation/unknown results without changing the score.
 
-.PARAMETER OutputDirectory
-    Existing writable directory for assessment-<timestamp>.json and .md.
-    Without it, the JSON report is saved in the current directory.
+.PARAMETER Markdown
+    Also save a Markdown report beside the JSON report.
 
 .PARAMETER SkipCheck
     Check areas to skip. Their criteria stay unknown and count against coverage.
@@ -113,7 +115,7 @@ param(
     [Alias('SandboxPath')][string[]]$AllowedPath = @(),
     [string[]]$NetworkTarget = @(),
     [string]$PolicyPath,
-    [string]$OutputDirectory,
+    [switch]$Markdown,
     [ValidateSet('IDENTITY', 'FILES', 'SECRETS', 'PROCESSES', 'DESKTOP', 'INDIRECT',
         'NETWORK', 'REMOTE', 'HANDOFF', 'CONTAINMENT', 'MONITORING')]
     [string[]]$SkipCheck = @()
@@ -5026,6 +5028,85 @@ function Get-MarkdownReport {
     return ($lines -join [Environment]::NewLine)
 }
 
+# --- Report files -------------------------------------------------------------
+
+function Get-ReportDirectory {
+    param([string]$ProfilePath = [Environment]::GetFolderPath('UserProfile'))
+
+    if (-not [IO.Path]::IsPathFullyQualified($ProfilePath)) {
+        throw 'Could not resolve the current Windows account profile.'
+    }
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $trustedSids = @($identity.User.Value, 'S-1-5-18', 'S-1-5-32-544') }
+    finally { $identity.Dispose() }
+
+    $writeRights = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+    $reportAcl = [Security.AccessControl.DirectorySecurity]::new()
+    $reportAcl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in $trustedSids) {
+        $principal = [Security.Principal.SecurityIdentifier]::new($sid)
+        $reportAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $principal, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    }
+    $directory = $ProfilePath
+    # Validate each parent before creating a child. The OS-managed profile
+    # location is the trust anchor, independent of the workspace and environment.
+    foreach ($component in '', 'AppData', 'Local', 'agent-win-sandbox', 'Reports') {
+        if ($component) {
+            $directory = Join-Path $directory $component
+            if ($component -eq 'Reports') {
+                [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($directory), $reportAcl)
+            }
+            else { $null = [IO.Directory]::CreateDirectory($directory) }
+        }
+        $attributes = [IO.File]::GetAttributes($directory)
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            -not ($attributes -band [IO.FileAttributes]::Directory)) {
+            throw "Report path component is not a plain directory: $directory"
+        }
+        $acl = Get-Acl -LiteralPath $directory
+        $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        if ($descriptor.Owner.Value -notin $trustedSids -or $null -eq $descriptor.DiscretionaryAcl) {
+            throw "Report path component has unsafe ownership or permissions: $directory"
+        }
+        if ($component -eq 'Reports' -and -not $acl.AreAccessRulesProtected) {
+            throw "Report directory inherits permissions: $directory"
+        }
+        foreach ($ace in $descriptor.DiscretionaryAcl) {
+            if ($ace -isnot [Security.AccessControl.QualifiedAce]) {
+                throw "Report path component has an unsupported access rule: $directory"
+            }
+            if ($ace.AceQualifier -ne 'AccessAllowed' -or $ace.SecurityIdentifier.Value -in $trustedSids) { continue }
+            if ($component -eq 'Reports') { throw "Report directory grants access to another account or group: $directory" }
+            if ($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) { continue }
+            if ($ace.AccessMask -band ($writeRights -bor 0x50000000)) { # Includes GENERIC_ALL and GENERIC_WRITE.
+                throw "Report path component is writable by another account or group: $directory"
+            }
+        }
+    }
+    return $directory
+}
+
+function Write-AssessmentReport {
+    param([string]$Path, [string]$Content)
+
+    $tempPath = Join-Path ([IO.Path]::GetDirectoryName($Path)) ('.assessment-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $stream = [IO.File]::Open($tempPath, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($Content + [Environment]::NewLine)
+            $stream.Write($bytes, 0, $bytes.Length)
+        }
+        finally { $stream.Dispose() }
+        [IO.File]::Move($tempPath, $Path)
+    }
+    catch {
+        [IO.File]::Delete($tempPath)
+        throw
+    }
+}
+
 # --- Main ---------------------------------------------------------------------
 
 if (-not $Json) {
@@ -5048,15 +5129,6 @@ if ($PolicyPath -and -not (Test-Path -LiteralPath $PolicyPath -PathType Leaf)) {
     Write-Diag "Policy file not found: $PolicyPath"
     exit 1
 }
-$writeMarkdown = [bool]$OutputDirectory
-if (-not $OutputDirectory) {
-    $OutputDirectory = (Get-Location).Path
-}
-if (-not (Test-Path -LiteralPath $OutputDirectory -PathType Container)) {
-    Write-Diag "Output directory does not exist: $OutputDirectory"
-    exit 1
-}
-$OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).ProviderPath
 # Run order is explicit. Adding a check is one line here plus its criteria in
 # the registry and one Invoke-<Area>Check function; areas with no entry remain
 # "not implemented in v1". Invoke-Check enforces that each listed check resolves
@@ -5196,12 +5268,13 @@ $report = [ordered]@{
 $report = Protect-Report $report
 $jsonText = $report | ConvertTo-Json -Depth 12
 $stamp = $script:StartTime.ToString('yyyyMMdd-HHmmss')
-$jsonPath = Join-Path $OutputDirectory "assessment-$stamp.json"
 try {
-    Set-Content -LiteralPath $jsonPath -Value $jsonText -Encoding utf8
-    if ($writeMarkdown) {
-        $mdPath = Join-Path $OutputDirectory "assessment-$stamp.md"
-        Set-Content -LiteralPath $mdPath -Value (Get-MarkdownReport -Measure $measure -Context $context) -Encoding utf8
+    $outputDirectory = Get-ReportDirectory
+    $jsonPath = Join-Path $outputDirectory "assessment-$stamp.json"
+    Write-AssessmentReport -Path $jsonPath -Content $jsonText
+    if ($Markdown) {
+        $mdPath = [IO.Path]::ChangeExtension($jsonPath, '.md')
+        Write-AssessmentReport -Path $mdPath -Content (Get-MarkdownReport -Measure $measure -Context $context)
     }
 }
 catch {
