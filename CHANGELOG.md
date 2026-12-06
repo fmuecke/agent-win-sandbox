@@ -7,9 +7,9 @@ Git log.
 
 - Fixed (security): Setup could grant `AgentSandbox` Modify on any folder
   through a junctioned workspace. Setup now refuses linked workspaces.
-- Changed (breaking): Setup installs fresh only. Remove an existing
-  installation with `Remove-AgentSandbox.ps1` first. Removal also cleans up
-  after a failed setup.
+- Added: `Setup-AgentSandbox.ps1 -Update` refreshes scripts and components
+  while keeping the account, profile, workspace, and settings. It backs up the
+  config before replacing components. Removal also cleans up after failed setup.
 - Added: Setup installs the removal script in Program Files before provisioning
   the account, so it is available for cleanup if setup fails later.
 - Fixed: Removal keeps the account until its network lock is removed.

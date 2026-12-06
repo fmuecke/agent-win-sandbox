@@ -331,6 +331,7 @@ else {
             Test-ConfigSetupField -Setup $setup -Field 'wfpLockVersion' -Expected $WfpLockVersion -Description 'wfp-lock version'
             Test-ConfigSetupField -Setup $setup -Field 'allowProxyVersion' -Expected $AllowProxyVersion -Description 'allowproxy version'
             Test-ConfigSetupRequiredField -Setup $setup -Field 'proxyOwnerSid' -Description 'Proxy launcher account SID'
+            if ($setup['updateInProgress']) { Fail 'Installation update is incomplete. Run Setup-AgentSandbox.ps1 -Update again.' }
         }
     }
     catch {

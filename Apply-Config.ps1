@@ -154,6 +154,9 @@ $setup = $config['setup']
 if ($setup -isnot [Collections.IDictionary]) {
     throw "Config has no setup section. Run Setup-AgentSandbox.ps1."
 }
+if ($setup['updateInProgress']) {
+    throw 'The installation update is incomplete. Run Setup-AgentSandbox.ps1 -Update again before applying settings.'
+}
 if ($settings.workspace -ne $setup['provisionedWorkspace']) {
     throw "workspace changed from '$($setup['provisionedWorkspace'])' to '$($settings.workspace)'. Run Setup-AgentSandbox.ps1 to provision a new workspace."
 }

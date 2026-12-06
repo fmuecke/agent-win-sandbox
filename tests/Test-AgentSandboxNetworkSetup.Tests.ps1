@@ -135,6 +135,14 @@ $installCleanup = Get-ScriptSection -Source $source -StartMarker '# --- 1. ' -En
 }
 
 # Exercise only installation orchestration; all host mutations are mocked.
+$setupAst = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$null)
+foreach ($name in 'Install-NetworkComponents', 'Update-AgentSandbox') {
+    $definition = $setupAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        }, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
 $installNetwork = Get-ScriptSection -Source $source -StartMarker '# --- 1c.' -EndMarker '# --- 1d.'
 & {
     $InstallRoot = 'C:\Program Files\fixture'
@@ -145,8 +153,8 @@ $installNetwork = Get-ScriptSection -Source $source -StartMarker '# --- 1c.' -En
     $events = [Collections.Generic.List[string]]::new()
     function Write-Step { }
     function Protect-AdminDirectory {
-        param($Path, [switch]$KeepAcl)
-        if ($Path -ne $AllowProxyStateRoot -or $KeepAcl) { throw 'Proxy directory must be admin-only.' }
+        param($Path, $FileCreatorSid)
+        if ($Path -ne $AllowProxyStateRoot -or $FileCreatorSid -ne $callingUserSid) { throw 'Only the launcher may create proxy runtime files.' }
         $events.Add('protect-dir')
     }
     function Install-PinnedExecutable {
@@ -172,6 +180,95 @@ $installNetwork = Get-ScriptSection -Source $source -StartMarker '# --- 1c.' -En
         throw "Unexpected installation order: $events; failure: $failure"
     }
     Write-Output 'PASS: proxy installation'
+}
+
+foreach ($case in 'complete', 'component failure', 'retry', 'legacy workspace root') {
+    & {
+        $InstallRoot = 'C:\Program Files\fixture'
+        $BootstrapRoot = Join-Path $InstallRoot 'bootstrap'
+        $InstalledConfigFile = Join-Path $InstallRoot 'config.json'
+        $callingUserSid = 'S-1-5-21-1-2-3-1001'
+        $userSid = 'S-1-5-21-1-2-3-1002'
+        $UserName = 'AgentSandbox'
+        $Version = '1.0.1'
+        $configFixture = Read-AgentSandboxConfig -Path (Join-Path $PSScriptRoot '..\config\agent-sandbox.json')
+        $configFixture['setup'] = [ordered]@{
+            userName = $UserName; proxyOwnerSid = $callingUserSid; provisionedWorkspace = $configFixture.workspace
+            appliedSettingsHash = 'previous'; networkLockApplied = $true; installedLaunchAs = $false
+        }
+        if ($case -eq 'retry') {
+            $configFixture.setup['updateInProgress'] = $true
+            $configFixture.setup.Remove('appliedSettingsHash')
+        }
+        $originalSettings = Get-AgentSandboxSettingsHash -Config $configFixture
+        $events = [Collections.Generic.List[string]]::new()
+        $writes = [Collections.Generic.List[object]]::new()
+        $ApplyConfigSource = { $events.Add('apply') }
+
+        function Get-AgentSandboxAdminItemIssue { }
+        function Read-AgentSandboxConfig { $configFixture }
+        function Show-SettingsWarnings { }
+        function Get-InstallerSourceOverlap { }
+        function Get-AgentSandboxWorkspaceIssue {
+            param($Path, $InstallerSid, [switch]$RequireProvisionedAcl, $LegacySandboxSid)
+            if (-not $RequireProvisionedAcl) { throw 'Update must require the protected workspace layout.' }
+            if ($case -eq 'legacy workspace root' -and -not $events.Contains('root')) {
+                if (-not $LegacySandboxSid) { return 'Legacy root Modify grant.' }
+                if ($LegacySandboxSid -ne $userSid) { throw 'Migration must validate the current account SID.' }
+            }
+        }
+        function Reset-WorkspaceAcl {
+            param($Path, $CallingUserSid, $SandboxSid, [switch]$RootOnly)
+            if (-not $RootOnly -or $SandboxSid -ne $userSid) { throw 'Update must only reset the root ACL.' }
+            $events.Add('root')
+        }
+        function Get-LocalUser { [pscustomobject]@{ SID = [pscustomobject]@{ Value = $userSid } } }
+        function Get-LocalGroupMember { }
+        function Assert-SandboxIdle { $events.Add('idle') }
+        function Stop-AgentSandboxProxyProcess { $events.Add('stop') }
+        function Write-Step { }
+        function Write-Host { }
+        function Install-LaunchAs {
+            param($InstallRoot, $DownloadUri, $ExpectedSha256, [switch]$PreserveAccount)
+            if (-not $PreserveAccount) { throw 'Update must preserve the enrolled account.' }
+            $events.Add('broker')
+        }
+        function Install-NetworkComponents {
+            $events.Add('network')
+            if ($case -eq 'component failure') { throw 'Simulated component failure.' }
+        }
+        function Install-LaunchScripts { $events.Add('scripts') }
+        function Install-AgentSandboxProtectedFile {
+            param($Destination, $Source, $Content, $UsersRights)
+            if ($Destination -like '*\config.backup-*.json' -and $Source -eq $InstalledConfigFile) { $events.Add('backup') }
+            elseif ($Destination -eq $InstalledConfigFile) {
+                $events.Add('config')
+                $writes.Add(($Content | ConvertFrom-Json -AsHashtable))
+            }
+        }
+
+        $errorMessage = $null
+        try { Update-AgentSandbox } catch { $errorMessage = $_.Exception.Message }
+        $expected = 'idle,backup,config,idle'
+        if ($case -eq 'legacy workspace root') { $expected += ',root' }
+        $expected += ',scripts,stop,broker,network'
+        if ($case -ne 'component failure') { $expected += ',config,apply' }
+        if (($events -join ',') -ne $expected) { throw "Unexpected update order ($case): $events. $errorMessage" }
+        if (-not $writes[0].setup.updateInProgress -or $writes[0].setup.Contains('appliedSettingsHash')) {
+            throw 'Update must block launch before changing any components.'
+        }
+        if ($case -eq 'component failure') {
+            if ($errorMessage -ne 'Simulated component failure.' -or $writes.Count -ne 1) { throw 'A failed update must remain blocked.' }
+        }
+        else {
+            $final = $writes[-1]
+            if ($errorMessage -or $final.setup.updateInProgress -or $final.setup.version -ne $Version -or
+                $final.setup.installedLaunchAs -ne $false -or (Get-AgentSandboxSettingsHash -Config $final) -ne $originalSettings) {
+                throw "Update changed user settings or ownership metadata: $errorMessage"
+            }
+        }
+        Write-Output "PASS: setup update $case"
+    }
 }
 
 # The installed-state checker must not require superseded firewall metadata or rules.

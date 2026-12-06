@@ -209,6 +209,9 @@ try {
 catch {
     Stop-LauncherError "Config at $ConfigFile is invalid: $($_.Exception.Message)"
 }
+if ($config['setup']['updateInProgress']) {
+    Stop-LauncherError 'The installation update is incomplete. Run Setup-AgentSandbox.ps1 -Update again.'
+}
 if ([string]$config['setup']['appliedSettingsHash'] -ne (Get-AgentSandboxSettingsHash -Config $config)) {
     Stop-LauncherError "Settings in $ConfigFile changed since they were last applied. $applyHint"
 }

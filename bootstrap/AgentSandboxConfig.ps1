@@ -232,7 +232,9 @@ function Get-AgentSandboxControlAceIssue {
         if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in $TrustedSids) { continue }
         if ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
         if (($rule.FileSystemRights -band $Rights) -or ([int64]$rule.FileSystemRights -band $GenericRights)) {
-            return "$($rule.IdentityReference.Value) can change $Path or its entries."
+            try { $account = $rule.IdentityReference.Translate([Security.Principal.NTAccount]).Value }
+            catch { $account = $rule.IdentityReference.Value }
+            return "$account can change $Path or its entries."
         }
     }
     return $null
@@ -241,7 +243,7 @@ function Get-AgentSandboxControlAceIssue {
 # Returns why $Path is not a plain directory (with -File, a plain file) that
 # only administrators own and can change, or $null.
 function Get-AgentSandboxAdminItemIssue {
-    param([string]$Path, [switch]$File)
+    param([string]$Path, [switch]$File, [string]$FileCreatorSid)
 
     $item = Get-Item -LiteralPath $Path -Force
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($item.PSIsContainer -eq [bool]$File)) {
@@ -250,6 +252,15 @@ function Get-AgentSandboxAdminItemIssue {
     $acl = Get-Acl -LiteralPath $Path
     $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     if ($ownerSid -notin $AgentSandboxWorkspaceAdminSids) { return "$Path is owned by $ownerSid." }
+    if ($FileCreatorSid) {
+        # The proxy launcher may create files beside its protected executable.
+        $create = [Security.AccessControl.FileSystemRights]::CreateFiles
+        $issue = Get-AgentSandboxControlAceIssue -Acl $acl -TrustedSids $AgentSandboxWorkspaceAdminSids -Path $Path `
+            -Rights ($AgentSandboxWriteRights -band -bnot $create) -GenericRights $AgentSandboxGenericWriteRights
+        if ($issue) { return $issue }
+        return Get-AgentSandboxControlAceIssue -Acl $acl -TrustedSids ($AgentSandboxWorkspaceAdminSids + $FileCreatorSid) `
+            -Path $Path -Rights $create
+    }
     return Get-AgentSandboxControlAceIssue -Acl $acl -TrustedSids $AgentSandboxWorkspaceAdminSids -Path $Path `
         -Rights $AgentSandboxWriteRights -GenericRights $AgentSandboxGenericWriteRights
 }
@@ -292,7 +303,8 @@ function Get-AgentSandboxWorkspaceAclIssue {
         [string]$Path,
         [string]$InstallerSid,
         [switch]$Ancestor,
-        [switch]$RequireProvisionedAcl
+        [switch]$RequireProvisionedAcl,
+        [string]$LegacySandboxSid
     )
 
     $trustedSids = @($AgentSandboxWorkspaceAdminSids) + $InstallerSid
@@ -315,6 +327,15 @@ function Get-AgentSandboxWorkspaceAclIssue {
         if (-not $Acl.AreAccessRulesProtected) {
             return "$Path inherits permissions from its parent instead of the permissions setup writes."
         }
+        if ($LegacySandboxSid) {
+            # Only the existing sandbox account may have the old root rights.
+            # In particular, a preexisting WRITE_DAC or WRITE_OWNER handle
+            # could undo the migration, even after the ACL is replaced.
+            $aclRights = [Security.AccessControl.FileSystemRights]'ChangePermissions, TakeOwnership'
+            $issue = Get-AgentSandboxControlAceIssue -Acl $Acl -TrustedSids $trustedSids -Path $Path -Rights $aclRights
+            if ($issue) { return $issue }
+            $trustedSids += $LegacySandboxSid
+        }
     }
     else {
         # Older Modify grants can be reset. A handle that can change the DACL
@@ -331,12 +352,14 @@ function Get-AgentSandboxWorkspaceAclIssue {
 # -AllowMissing accepts a workspace that does not exist yet.
 # -RequireProvisionedAcl also checks the root DACL is protected and denies
 # control of the root itself, including the rights to set a reparse point.
+# -LegacySandboxSid tolerates the old root grant only for its migration.
 function Get-AgentSandboxWorkspaceIssue {
     param(
         [string]$Path,
         [string]$InstallerSid,
         [switch]$AllowMissing,
-        [switch]$RequireProvisionedAcl
+        [switch]$RequireProvisionedAcl,
+        [string]$LegacySandboxSid
     )
 
     $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd('\')
@@ -355,7 +378,7 @@ function Get-AgentSandboxWorkspaceIssue {
         try { $acl = Get-Acl -LiteralPath $current -ErrorAction Stop }
         catch { return "Cannot read the permissions of ${current}: $($_.Exception.Message)" }
         $issue = Get-AgentSandboxWorkspaceAclIssue -Acl $acl -InstallerSid $InstallerSid -Path $current `
-            -Ancestor:($current -ne $fullPath) -RequireProvisionedAcl:$RequireProvisionedAcl
+            -Ancestor:($current -ne $fullPath) -RequireProvisionedAcl:$RequireProvisionedAcl -LegacySandboxSid $LegacySandboxSid
         if ($issue) { return $issue }
     }
     return $null

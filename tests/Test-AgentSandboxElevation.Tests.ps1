@@ -88,7 +88,7 @@ if ($plan.ChildExitCode -ne 0) { exit ([int]$plan.ChildExitCode) }
         Set-Content -LiteralPath $fixture -Value ($prefix + $record) -Encoding utf8NoBOM
 
         $cases = @('success', 'failure', 'child-cancel', 'child-throw', 'start-error', 'already-elevated', 'already-elevated-throw', 'missing-pwsh')
-        if ($scriptName -eq 'Setup-AgentSandbox.ps1') { $cases += 'parameters', 'quoted-path', 'invalid-port' }
+        if ($scriptName -eq 'Setup-AgentSandbox.ps1') { $cases += 'parameters', 'quoted-path', 'invalid-port', 'update' }
         if ($scriptName -eq 'Remove-AgentSandbox.ps1') { $cases += 'parameters', 'disabled-switches', 'ambient-whatif', 'incomplete' }
         foreach ($case in $cases) {
             foreach ($name in 'started.txt', 'received.json') {
@@ -136,6 +136,9 @@ if ($plan.ChildExitCode -ne 0) { exit ([int]$plan.ChildExitCode) }
             elseif ($case -eq 'invalid-port') {
                 foreach ($argument in '-ProxyPort', '65536') { $info.ArgumentList.Add($argument) }
             }
+            elseif ($case -eq 'update') {
+                $info.ArgumentList.Add('-Update')
+            }
             $result = Invoke-TestProcess -StartInfo $info
             $expectedExit = switch ($case) {
                 { $_ -in 'start-error', 'missing-pwsh', 'quoted-path', 'invalid-port', 'child-throw', 'already-elevated-throw', 'incomplete' } { 1 }
@@ -147,7 +150,7 @@ if ($plan.ChildExitCode -ne 0) { exit ([int]$plan.ChildExitCode) }
                 throw "$scriptName $case : wrong relaunch behavior."
             }
             $shouldContinue = $case -in 'success', 'failure', 'child-cancel', 'child-throw', 'already-elevated', 'already-elevated-throw',
-            'parameters', 'disabled-switches', 'ambient-whatif', 'incomplete'
+            'parameters', 'disabled-switches', 'ambient-whatif', 'incomplete', 'update'
             $receivedPath = Join-Path $fixtureRoot 'received.json'
             if ((Test-Path -LiteralPath $receivedPath) -ne $shouldContinue) { throw "$scriptName $case : wrong continuation behavior." }
             if ($shouldContinue) {
@@ -174,6 +177,9 @@ if ($plan.ChildExitCode -ne 0) { exit ([int]$plan.ChildExitCode) }
                 }
                 elseif ($case -eq 'ambient-whatif') {
                     if ($received.Count -ne 1 -or $received.WhatIf.IsPresent -ne $true) { throw 'Removal lost the caller preview preference.' }
+                }
+                elseif ($case -eq 'update') {
+                    if ($received.Count -ne 1 -or $received.Update.IsPresent -ne $true) { throw 'Setup lost -Update during relaunch.' }
                 }
                 elseif ($received.Count -ne 0) { throw 'Omitted parameters were added during relaunch.' }
             }

@@ -86,7 +86,7 @@ Use `-ProxyPort 18080` to try another port, or `-PrepareOnly` to create and insp
 
 ## Installation
 
-Note: Setup installs fresh only. Remove an existing installation, including an older version, with `Remove-AgentSandbox.ps1` first. There is no automatic migration.
+Run Setup without `-Update` for a fresh installation. Use `-Update` for an existing installation with a protected workspace.
 
 Run once from PowerShell 7, using the account that will normally launch the sandbox. Setup requests administrator elevation when needed:
 
@@ -99,6 +99,18 @@ Run setup and any source copy of the removal script from a reviewed release or a
 Setup optionally deploys the Claude Code managed settings to `C:\Program Files\ClaudeCode\managed-settings.json`; it asks before replacing an existing file because this policy is machine-wide and shared by every Claude Code user. 
 It downloads and hash-verifies the `launch-as` package, then lets `launch-as-admin` install the broker and all command-line tools together under `C:\Program Files\launch-as`. It also installs pinned `wfp-lock` and `allowproxy` binaries under protected `C:\Program Files\agent-win-sandbox`, writes the protected `config.json`, and runs `Apply-Config.ps1` to apply the per-user WFP lock. The launcher passes the proxy policy directly to `allowproxy -config-json`, derived from `config.json`. Background mode keeps a temporary JSON and PID file beside `allowproxy\allowproxy.exe` until the proxy stops; no separate policy file is maintained.
 The launcher starts the proxy under the launcher account. Setup enrolls `AgentSandbox` and creates the `Agent Sandbox` Public Desktop shortcut.
+
+## Update an installation
+
+Close your Agent Sandbox terminals and any other sessions using the shared `launch-as` broker. Run Setup from a trusted copy under the same Windows account that originally installed Agent Sandbox:
+
+```powershell
+.\Setup-AgentSandbox.ps1 -Update
+```
+
+The update replaces the installed scripts and the pinned `launch-as`, `wfp-lock`, and `allowproxy` components. It keeps the sandbox account, profile, workspace, and current settings. It backs up `config.json` as `config.backup-*.json` in `C:\Program Files\agent-win-sandbox` before it replaces any components and prints the backup path. If an update fails, rerun the same command. The launcher refuses to start until the components are updated and the settings are applied and verified.
+
+If the sandbox account has the older inheritable Modify grant on the workspace root, the update migrates the root ACL. Files and subdirectories keep their existing permissions.
 Component directories are not added to `PATH`.
 
 ### Configuration
@@ -122,7 +134,7 @@ All settings live in `C:\Program Files\agent-win-sandbox\config.json`, which onl
 - `directEndpoints`: IP literals (`10.0.0.5:1433`, `[2001:db8::5]:443`) the sandbox may reach directly, bypassing the proxy. Each needs a label that explains why. Host names are rejected: the WFP lock matches addresses. At most 31 entries.
 - Setup also writes a generated `setup` section; do not edit it.
 
-Setup merges settings in this order, later wins: `config\agent-sandbox.json` defaults, the installed `config.json`, `-ConfigFile`, then `-SandboxPath` and `-ProxyPort`. Objects merge key by key; a list replaces the earlier list.
+Fresh setup merges settings from `config\agent-sandbox.json` defaults, then `-ConfigFile`, then `-SandboxPath` and `-ProxyPort`. Objects merge key by key, and lists are replaced. An update preserves the installed settings. Edit `config.json` after the update to change them.
 
 ```powershell
 .\Setup-AgentSandbox.ps1 -ConfigFile .\my-sandbox.json

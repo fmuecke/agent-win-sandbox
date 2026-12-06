@@ -28,10 +28,9 @@
       -ConfigFile, then -SandboxPath/-ProxyPort.
       Objects merge by key; lists replace. Setup applies them with
       Apply-Config.ps1.
-    - Setup installs fresh only. It stops if Agent Sandbox or the AgentSandbox
-      account exists: run the installed Remove-AgentSandbox.ps1 first, or use
-      a copy from the matching release. Setup keeps an existing workspace and
-      resets its owner and permissions after confirmation.
+    - Use -Update to refresh a supported installation while keeping its
+      account, profile, workspace and settings. Fresh setup keeps an existing
+      workspace and resets its owner and permissions after confirmation.
     - Without -SandboxPath or a workspace in -ConfigFile, setup prompts for
       the workspace directory.
 #>
@@ -41,6 +40,7 @@ param(
     [string]$ConfigFile, # settings to merge over the defaults
     [string]$SandboxPath,
     [ValidateRange(1, 65535)][int]$ProxyPort,
+    [switch]$Update,
     [Parameter(DontShow)][switch]$KeepWindowOpen # set by the elevation relaunch
 )
 
@@ -89,6 +89,7 @@ if (-not (Test-Administrator)) {
     if ($PSBoundParameters.ContainsKey('ProxyPort')) {
         $arguments += " -ProxyPort $ProxyPort"
     }
+    if ($Update) { $arguments += ' -Update' }
     $powerShell = Join-Path $PSHOME 'pwsh.exe'
     if (-not (Test-Path -LiteralPath $powerShell -PathType Leaf)) {
         throw "PowerShell 7 executable not found at $powerShell."
@@ -188,10 +189,10 @@ function Set-AdminWriteAcl {
 # reset, so such a directory must be deleted and created fresh. -KeepAcl leaves
 # the ACL of a shared directory as it is.
 function Protect-AdminDirectory {
-    param([string]$Path, [switch]$KeepAcl)
+    param([string]$Path, [switch]$KeepAcl, [string]$FileCreatorSid)
 
     if (Test-Path -LiteralPath $Path) {
-        $issue = Get-AgentSandboxAdminItemIssue -Path $Path
+        $issue = Get-AgentSandboxAdminItemIssue -Path $Path -FileCreatorSid $FileCreatorSid
         if ($issue) {
             throw "Refusing to reuse ${Path}: $issue Open handles may keep that access. Delete the folder (Remove-AgentSandbox.ps1 removes the sandbox's own folders), then run setup again."
         }
@@ -216,7 +217,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
-public static class AgentSandboxWorkspaceAcl
+public static class AgentSandboxWorkspaceAclEditor
 {
     [StructLayout(LayoutKind.Sequential)]
     struct AttributeTagInfo { public uint Attributes; public uint ReparseTag; }
@@ -409,7 +410,7 @@ public static class AgentSandboxWorkspaceAcl
     }
 
     // Returns the entries left unchanged, each with the reason.
-    public static List<string> Reset(string path, byte[] root, byte[] folder, byte[] file, Action<byte[]> validateRoot)
+    public static List<string> Reset(string path, byte[] root, byte[] folder, byte[] file, Action<byte[]> validateRoot, bool rootOnly)
     {
         bool backupWasEnabled, restoreWasEnabled, ignored;
         Check(RtlAdjustPrivilege(17 /* SeBackupPrivilege */, true, false, out backupWasEnabled), "Could not enable SeBackupPrivilege");
@@ -431,7 +432,7 @@ public static class AgentSandboxWorkspaceAcl
                     validateRoot(GetSecurity(handle, path));
                     List<string> skipped = new List<string>();
                     SetSecurity(handle, root, path);
-                    ResetChildren(handle, path, folder, file, skipped);
+                    if (!rootOnly) { ResetChildren(handle, path, folder, file, skipped); }
                     return skipped;
                 }
             }
@@ -448,7 +449,8 @@ public static class AgentSandboxWorkspaceAcl
 }
 '@
 function Add-WorkspaceAclType {
-    if (-not ('AgentSandboxWorkspaceAcl' -as [type])) { Add-Type -TypeDefinition $WorkspaceAclSource }
+    # A previous Setup may have loaded AgentSandboxWorkspaceAcl in this host.
+    if (-not ('AgentSandboxWorkspaceAclEditor' -as [type])) { Add-Type -TypeDefinition $WorkspaceAclSource }
 }
 # Setup copies its own files into Program Files after it lets AgentSandbox
 # change the workspace, so neither may contain the other. Links are followed;
@@ -465,8 +467,8 @@ function Get-InstallerSourceOverlap {
         $existing = Split-Path -Path $existing -Parent
     }
     if (-not $existing) { return $null }
-    $workspacePath = [AgentSandboxWorkspaceAcl]::GetFinalPath($existing).TrimEnd('\') + $missing
-    $sourcePath = [AgentSandboxWorkspaceAcl]::GetFinalPath($Source).TrimEnd('\')
+    $workspacePath = [AgentSandboxWorkspaceAclEditor]::GetFinalPath($existing).TrimEnd('\') + $missing
+    $sourcePath = [AgentSandboxWorkspaceAclEditor]::GetFinalPath($Source).TrimEnd('\')
     if ("$sourcePath\".StartsWith("$workspacePath\", [StringComparison]::OrdinalIgnoreCase) -or
         "$workspacePath\".StartsWith("$sourcePath\", [StringComparison]::OrdinalIgnoreCase)) {
         return "Setup runs from $sourcePath, which overlaps the workspace $workspacePath."
@@ -484,7 +486,7 @@ function ConvertTo-SecurityDescriptorBytes {
 # The calling user owns everything. AgentSandbox may create subdirectories at
 # the root and has Modify on children. Returns the entries left unchanged.
 function Reset-WorkspaceAcl {
-    param([string]$Path, [string]$CallingUserSid, [string]$SandboxSid)
+    param([string]$Path, [string]$CallingUserSid, [string]$SandboxSid, [switch]$RootOnly)
 
     Add-WorkspaceAclType
     $modify = '0x1301bf'
@@ -498,10 +500,12 @@ function Reset-WorkspaceAcl {
 
         $acl = [Security.AccessControl.DirectorySecurity]::new()
         $acl.SetSecurityDescriptorBinaryForm($Descriptor)
-        $issue = Get-AgentSandboxWorkspaceAclIssue -Acl $acl -Path $Path -InstallerSid $CallingUserSid
+        $legacySid = if ($RootOnly) { $SandboxSid }
+        $issue = Get-AgentSandboxWorkspaceAclIssue -Acl $acl -Path $Path -InstallerSid $CallingUserSid `
+            -RequireProvisionedAcl:$RootOnly -LegacySandboxSid $legacySid
         if ($issue) { throw "Refusing to use the opened workspace: $issue" }
     }
-    return [AgentSandboxWorkspaceAcl]::Reset([IO.Path]::GetFullPath($Path).TrimEnd('\'), $root, $folder, $file, $validateRoot)
+    return [AgentSandboxWorkspaceAclEditor]::Reset([IO.Path]::GetFullPath($Path).TrimEnd('\'), $root, $folder, $file, $validateRoot, $RootOnly)
 }
 function Get-IdentitySidValue {
     param([Security.Principal.IdentityReference]$Identity)
@@ -589,8 +593,23 @@ function Install-LaunchAs {
     param(
         [string]$InstallRoot,
         [string]$DownloadUri,
-        [string]$ExpectedSha256
+        [string]$ExpectedSha256,
+        [switch]$PreserveAccount
     )
+
+    $componentFiles = 'launch-as.exe', 'launch-as-admin.exe', 'launch-as-broker.exe', 'launch-as-conhost.exe', 'conpty.dll', 'OpenConsole.exe'
+    if (Get-Item -LiteralPath $InstallRoot -Force -ErrorAction SilentlyContinue) {
+        $issue = Get-AgentSandboxAdminItemIssue -Path $InstallRoot
+        if ($issue) { throw "Refusing to replace launch-as files: $issue" }
+        foreach ($name in $componentFiles) {
+            $path = Join-Path $InstallRoot $name
+            $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            if (-not $item) { continue }
+            if ($item.LinkType) { throw "Refusing to replace linked launch-as file: $path" }
+            $issue = Get-AgentSandboxAdminItemIssue -Path $path -File
+            if ($issue) { throw "Refusing to replace launch-as files: $issue" }
+        }
+    }
 
     $tempRoot = Join-Path $env:TEMP ("agent-win-sandbox-launch-as-" + [guid]::NewGuid().ToString('N'))
     $archivePath = Join-Path $tempRoot 'launch-as.zip'
@@ -607,7 +626,7 @@ function Install-LaunchAs {
 
         Expand-Archive -LiteralPath $archivePath -DestinationPath $extractPath -Force
         $releaseFiles = @{}
-        foreach ($name in 'launch-as.exe', 'launch-as-admin.exe', 'launch-as-broker.exe', 'launch-as-conhost.exe') {
+        foreach ($name in $componentFiles) {
             $matches = @(Get-ChildItem -LiteralPath $extractPath -Filter $name -File -Recurse)
             if ($matches.Count -ne 1) {
                 throw "Expected exactly one $name in the release archive; found $($matches.Count)."
@@ -616,7 +635,7 @@ function Install-LaunchAs {
         }
 
         # Removal may uninstall launch-as only if setup installed it where none was.
-        if (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'launch-as-admin.exe'))) {
+        if (-not $PreserveAccount -and -not (Test-Path -LiteralPath (Join-Path $InstallRoot 'launch-as-admin.exe'))) {
             $config.setup.installedLaunchAs = $true
             Install-AgentSandboxProtectedFile -Destination $InstalledConfigFile -Content ($config | ConvertTo-Json -Depth 10) -UsersRights 'RX'
         }
@@ -637,6 +656,7 @@ function Install-LaunchAs {
             throw "Could not list launch-as broker accounts (exit code $LASTEXITCODE)."
         }
         if ($UserName -notin $enrolledAccounts) {
+            if ($PreserveAccount) { throw "'$UserName' is no longer enrolled in launch-as. The Windows account was kept." }
             & $releaseFiles['launch-as-admin.exe'].FullName create --takeover $UserName --force
             if ($LASTEXITCODE -ne 0) {
                 throw "Could not enroll '$UserName' with launch-as (exit code $LASTEXITCODE)."
@@ -740,6 +760,121 @@ function Show-SettingsWarnings {
         Write-Warning $warning
     }
 }
+
+function Install-NetworkComponents {
+    Write-Step "Installing network proxy $AllowProxyVersion and wfp-lock $WfpLockVersion"
+    Protect-AdminDirectory -Path $AllowProxyStateRoot -FileCreatorSid $callingUserSid
+    Install-PinnedExecutable -Name 'wfp-lock' -DownloadUri $WfpLockUri `
+        -ExpectedSha256 $WfpLockSha256 -Destination $WfpLockExe
+    Install-PinnedExecutable -Name 'allowproxy' -DownloadUri $AllowProxyUri `
+        -ExpectedSha256 $AllowProxySha256 -Destination $AllowProxyExe
+    # Inline mode writes runtime files beside its protected executable.
+    $launcherCreateAce = "*${callingUserSid}:(WD)"
+    $launcherFileAce = "*${callingUserSid}:(OI)(CI)(IO)M"
+    icacls $AllowProxyStateRoot /grant:r $launcherCreateAce $launcherFileAce | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not protect $AllowProxyStateRoot." }
+}
+
+function Install-LaunchScripts {
+    Write-Step 'Copying trusted launch artifacts to Program Files'
+    $launchArtifacts = @(
+        [pscustomobject]@{ Name = 'configuration apply command'; Source = $ApplyConfigSource; Destination = $ApplyConfigScript },
+        [pscustomobject]@{ Name = 'launcher'; Source = $LauncherSource; Destination = $LauncherScript },
+        [pscustomobject]@{ Name = 'checker'; Source = $CheckerSource; Destination = $CheckerScript },
+        [pscustomobject]@{ Name = 'exposure diagnostic'; Source = $ExposureCheckSource; Destination = $ExposureCheckScript },
+        [pscustomobject]@{ Name = 'shell initializer'; Source = $ShellInitSource; Destination = $ShellInitScript },
+        [pscustomobject]@{ Name = 'Developer Shell command'; Source = $DevShellSource; Destination = $DevShellScript },
+        [pscustomobject]@{ Name = 'Claude command'; Source = $ClaudeWrapperSource; Destination = $ClaudeWrapperScript },
+        [pscustomobject]@{ Name = 'Copilot command'; Source = $CopilotWrapperSource; Destination = $CopilotWrapperScript }
+    )
+    foreach ($artifact in $launchArtifacts) {
+        if (-not (Test-Path -LiteralPath $artifact.Source -PathType Leaf)) {
+            throw "$($artifact.Name) source not found: $($artifact.Source)"
+        }
+        Install-AgentSandboxProtectedFile -Destination $artifact.Destination -Source $artifact.Source -UsersRights 'RX'
+        Write-Host "  wrote $($artifact.Destination)" -ForegroundColor Green
+    }
+}
+
+function Assert-SandboxIdle {
+    param([string]$SandboxSid)
+
+    $profile = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$SandboxSid'"
+    if ($profile -and $profile.Loaded) { throw "Close all '$UserName' sessions before updating." }
+}
+
+function Update-AgentSandbox {
+    foreach ($path in $BootstrapRoot, $InstalledConfigFile) {
+        $issue = Get-AgentSandboxAdminItemIssue -Path $path -File:($path -eq $InstalledConfigFile)
+        if ($issue) { throw "Refusing to update: $issue" }
+    }
+    $config = Read-AgentSandboxConfig -Path $InstalledConfigFile
+    $setup = $config['setup']
+    $settings = Get-AgentSandboxSettings -Config $config
+    Show-SettingsWarnings -Settings $settings
+    if ($setup -isnot [Collections.IDictionary] -or $setup['userName'] -ne $UserName -or
+        $setup['proxyOwnerSid'] -ne $callingUserSid -or $setup['provisionedWorkspace'] -ne $settings.workspace) {
+        throw 'Update requires the original installing account and a config for the provisioned workspace.'
+    }
+    $sandboxUser = Get-LocalUser -Name $UserName
+    $sandboxSid = $sandboxUser.SID.Value
+    if ((Get-LocalGroupMember -SID $BuiltinAdministratorsSid).SID.Value -contains $sandboxSid) {
+        throw "Refusing to update while '$UserName' is an administrator."
+    }
+    $workspaceIssue = Get-AgentSandboxWorkspaceIssue -Path $settings.workspace -InstallerSid $callingUserSid -RequireProvisionedAcl
+    $migrateRoot = [bool]$workspaceIssue
+    if ($migrateRoot) {
+        $workspaceIssue = Get-AgentSandboxWorkspaceIssue -Path $settings.workspace -InstallerSid $callingUserSid `
+            -RequireProvisionedAcl -LegacySandboxSid $sandboxSid
+    }
+    if (-not $workspaceIssue) { $workspaceIssue = Get-InstallerSourceOverlap -Workspace $settings.workspace -Source $PSScriptRoot }
+    if ($workspaceIssue) { throw "Refusing to update: $workspaceIssue" }
+    Assert-SandboxIdle -SandboxSid $sandboxSid
+
+    $backup = Join-Path $InstallRoot "config.backup-$([guid]::NewGuid().ToString('N')).json"
+    Install-AgentSandboxProtectedFile -Destination $backup -Source $InstalledConfigFile -UsersRights 'R'
+    Write-Host "  configuration backup: $backup" -ForegroundColor Green
+
+    # Invalidate the hash for older launchers as well. A failed component
+    # update leaves the new launcher and Apply-Config blocked until a retry.
+    $setup['updateInProgress'] = $true
+    [void]$setup.Remove('appliedSettingsHash')
+    Install-AgentSandboxProtectedFile -Destination $InstalledConfigFile -Content ($config | ConvertTo-Json -Depth 10) -UsersRights 'RX'
+    Assert-SandboxIdle -SandboxSid $sandboxSid
+    if ($migrateRoot) {
+        $accountName = "$([Environment]::MachineName)\$UserName"
+        $running = Get-Process -IncludeUserName | Where-Object UserName -EQ $accountName | Select-Object -First 1
+        if ($running) { throw "Close all processes running as '$accountName' before migrating the workspace root." }
+        Write-Step 'Updating permissions on the workspace root'
+        $null = Reset-WorkspaceAcl -Path $settings.workspace -CallingUserSid $callingUserSid -SandboxSid $sandboxSid -RootOnly
+        $workspaceIssue = Get-AgentSandboxWorkspaceIssue -Path $settings.workspace -InstallerSid $callingUserSid -RequireProvisionedAcl
+        if ($workspaceIssue) { throw "The workspace root did not pass validation: $workspaceIssue" }
+    }
+
+    # Publish scripts that recognize the update state before changing binaries.
+    Install-AgentSandboxProtectedFile -Destination $ConfigFunctionsScript -Source $ConfigFunctionsSource -UsersRights 'RX'
+    Install-AgentSandboxProtectedFile -Destination $RemoveScript -Source $RemoveSource -UsersRights 'RX'
+    Install-LaunchScripts
+
+    $null = Stop-AgentSandboxProxyProcess -Exe $AllowProxyExe
+    Write-Step "Updating launch-as to $LaunchAsVersion"
+    Install-LaunchAs -InstallRoot $LaunchAsInstallRoot -DownloadUri $LaunchAsDownloadUri `
+        -ExpectedSha256 $LaunchAsSha256 -PreserveAccount
+    if ((Get-LocalUser -Name $UserName).SID.Value -ne $sandboxSid) {
+        throw "The SID of '$UserName' changed during the update."
+    }
+    Install-NetworkComponents
+
+    $setup['version'] = $Version
+    $setup['launchAsVersion'] = $LaunchAsVersion
+    $setup['wfpLockVersion'] = $WfpLockVersion
+    $setup['allowProxyVersion'] = $AllowProxyVersion
+    [void]$setup.Remove('updateInProgress')
+    Install-AgentSandboxProtectedFile -Destination $InstalledConfigFile -Content ($config | ConvertTo-Json -Depth 10) -UsersRights 'RX'
+    & $ApplyConfigSource
+    Write-Step 'Update complete. The sandbox account, profile and workspace were preserved.'
+}
+
 # --- 0. Sanity ----------------------------------------------------------------
 if (-not (Test-Path $PwshExe -PathType Leaf)) {
     throw "PowerShell 7 is required but was not found at $PwshExe. Install it machine-wide before setup."
@@ -748,13 +883,27 @@ $pwshVersion = & $PwshExe -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion
 if ($LASTEXITCODE -ne 0) {
     throw "PowerShell 7 at $PwshExe could not be started."
 }
-# Setup installs fresh only. It never reuses or updates an existing installation.
-if ((Test-Path -LiteralPath $InstallRoot) -or (Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue)) {
-    throw "Agent Sandbox is already installed ($InstallRoot or the '$UserName' account exists). Run $RemoveScript if available, or use the remover from the matching trusted release. Then run setup again."
-}
-
 $callingUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name  # DOMAIN\user
 $callingUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($Update) {
+    if ($PSBoundParameters.ContainsKey('ConfigFile') -or $PSBoundParameters.ContainsKey('SandboxPath') -or $PSBoundParameters.ContainsKey('ProxyPort')) {
+        throw '-Update keeps the installed settings. Edit config.json and run Apply-Config.ps1 to change settings after the update.'
+    }
+    $issue = Get-AgentSandboxAdminItemIssue -Path $InstallRoot
+    if ($issue) { throw "Refusing to update: $issue" }
+    # Reserve the protected installation for one updater. Windows removes the
+    # lock on close, including when a failed installer process exits.
+    $updateLock = [IO.FileStream]::new((Join-Path $InstallRoot 'update.lock'), [IO.FileMode]::CreateNew,
+        [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    try { Update-AgentSandbox }
+    finally { $updateLock.Dispose() }
+    Wait-WindowClose -Message 'Press Enter to close this window.'
+    return
+}
+if ((Test-Path -LiteralPath $InstallRoot) -or (Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue)) {
+    throw "Agent Sandbox is already installed. Use -Update to keep the account or run $RemoveScript for a clean reinstall."
+}
+
 $callingProfile = $env:USERPROFILE
 Write-Step "PowerShell 7: $pwshVersion"
 Write-Step "Calling user: $callingUser"
@@ -904,19 +1053,7 @@ New-ItemProperty -Path $ualPath -Name $UserName -Value 0 -PropertyType DWord -Fo
 Write-Host "  hidden from the login screen" -ForegroundColor Green
 
 # --- 1c. Protected proxy and account-scoped network lock --------------------
-Write-Step "Installing network proxy $AllowProxyVersion and wfp-lock $WfpLockVersion"
-# Section 1 already protected $InstallRoot.
-Protect-AdminDirectory -Path $AllowProxyStateRoot
-Install-PinnedExecutable -Name 'wfp-lock' -DownloadUri $WfpLockUri `
-    -ExpectedSha256 $WfpLockSha256 -Destination $WfpLockExe
-Install-PinnedExecutable -Name 'allowproxy' -DownloadUri $AllowProxyUri `
-    -ExpectedSha256 $AllowProxySha256 -Destination $AllowProxyExe
-# Inline mode writes runtime files beside its executable. The executable keeps
-# its protected admin-write-only ACL.
-$launcherCreateAce = "*${callingUserSid}:(WD)"
-$launcherFileAce = "*${callingUserSid}:(OI)(CI)(IO)M"
-icacls $AllowProxyStateRoot /grant:r $launcherCreateAce $launcherFileAce | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Could not protect $AllowProxyStateRoot." }
+Install-NetworkComponents
 
 # --- 1d. Apply network settings -----------------------------------------------
 & $ApplyConfigSource
@@ -997,29 +1134,7 @@ else {
 # Standard users can run machine-wide tools without extra Program Files grants.
 
 # --- 6. Copy trusted launch artifacts into Program Files ---------------------
-# Keep launch files outside the writable workspace and readable by AgentSandbox.
-# Lock them admin-write / Users-RX so the agent cannot rewrite launch code.
-Write-Step "Copying trusted launch artifacts to Program Files"
-
-# The install and bootstrap directories were protected in step 1.
-$launchArtifacts = @(
-    [pscustomobject]@{ Name = 'launcher'; Source = $LauncherSource; Destination = $LauncherScript },
-    [pscustomobject]@{ Name = 'configuration apply command'; Source = $ApplyConfigSource; Destination = $ApplyConfigScript },
-    [pscustomobject]@{ Name = 'checker'; Source = $CheckerSource; Destination = $CheckerScript },
-    [pscustomobject]@{ Name = 'exposure diagnostic'; Source = $ExposureCheckSource; Destination = $ExposureCheckScript },
-    [pscustomobject]@{ Name = 'shell initializer'; Source = $ShellInitSource; Destination = $ShellInitScript },
-    [pscustomobject]@{ Name = 'Developer Shell command'; Source = $DevShellSource; Destination = $DevShellScript },
-    [pscustomobject]@{ Name = 'Claude command'; Source = $ClaudeWrapperSource; Destination = $ClaudeWrapperScript },
-    [pscustomobject]@{ Name = 'Copilot command'; Source = $CopilotWrapperSource; Destination = $CopilotWrapperScript }
-)
-foreach ($artifact in $launchArtifacts) {
-    if (-not (Test-Path $artifact.Source)) {
-        throw "$($artifact.Name) source not found: $($artifact.Source)"
-    }
-    Install-AgentSandboxProtectedFile -Destination $artifact.Destination -Source $artifact.Source -UsersRights 'RX'
-    Write-Host "  wrote $($artifact.Destination)" -ForegroundColor Green
-}
-Write-Host "  locked Program Files artifacts: Administrators/SYSTEM full, Users read+execute" -ForegroundColor Green
+Install-LaunchScripts
 
 # --- 6b. Desktop shortcut for double-click launch ----------------------------
 Write-Step "Creating desktop shortcut"

@@ -47,8 +47,8 @@ Setup creates `AgentSandbox` when absent and:
 - Installs [`allowproxy`](https://github.com/fmuecke/allowproxy) with
   inline JSON derived from `proxy.allowedHosts`. The launcher starts one proxy
   shared by all sessions.
-- Installs fresh only: it stops if Agent Sandbox or the `AgentSandbox` account
-  exists. `Apply-Config.ps1` applies edited settings.
+- Installs fresh by default. `-Update` refreshes a supported installation in
+  place. `Apply-Config.ps1` applies edited settings.
 - Installs both network executables in the private, admin-write
   `C:\Program Files\agent-win-sandbox` folder. Removal deletes that folder
   with the rest of the generated state; older shared Program Files copies remain.
@@ -167,8 +167,11 @@ Run from an elevated PowerShell:
 Setup prompts for the workspace base (Enter accepts `C:\dev`), confirmation to
 reset an existing workspace, and optional managed-settings deployment. It
 installs and enrolls the broker-managed account without displaying its password.
-Existing installations, including older versions, must be removed with
-`Remove-AgentSandbox.ps1` first; there is no automatic migration.
+Use `-Update` with an existing protected workspace to keep the account and
+profile. Close active Agent Sandbox and other `launch-as` sessions first.
+Setup backs up the config under Program Files, updates the installed tools and
+scripts, and applies the current network settings. Rerun `-Update` after a
+failure. See [Update an installation](../README.md#update-an-installation).
 
 Start the sandbox:
 

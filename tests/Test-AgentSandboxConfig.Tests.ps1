@@ -158,6 +158,23 @@ try {
             throw "Unexpected root access was accepted: $access"
         }
     }
+    $rootSecurity.SetSecurityDescriptorSddlForm("O:${installerSid}D:P(A;OICI;0x1301bf;;;$sandboxSid)")
+    if ((Get-AgentSandboxWorkspaceAclIssue @workspaceAclArgs -RequireProvisionedAcl) -cne "$sandboxSid can change C:\AgentSandbox or its entries." -or
+        (Get-AgentSandboxWorkspaceAclIssue @workspaceAclArgs -RequireProvisionedAcl -LegacySandboxSid $sandboxSid)) {
+        throw 'Only root migration may accept the legacy Modify grant. Report its SID if the account is unresolved.'
+    }
+    $usersSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+    $usersName = $usersSid.Translate([Security.Principal.NTAccount]).Value
+    $rootSecurity.SetSecurityDescriptorSddlForm("O:${installerSid}D:P(A;;0x2;;;BU)")
+    if ((Get-AgentSandboxWorkspaceAclIssue @workspaceAclArgs -RequireProvisionedAcl) -cne "$usersName can change C:\AgentSandbox or its entries.") {
+        throw 'Workspace ACL errors must report the account name when Windows can resolve it.'
+    }
+    foreach ($ace in "(A;;WD;;;$sandboxSid)", '(A;;0x2;;;BU)') {
+        $rootSecurity.SetSecurityDescriptorSddlForm("O:${installerSid}D:P(A;OICI;0x1301bf;;;$sandboxSid)$ace")
+        if (-not (Get-AgentSandboxWorkspaceAclIssue @workspaceAclArgs -RequireProvisionedAcl -LegacySandboxSid $sandboxSid)) {
+            throw 'Legacy root migration accepted an unrelated effective write or a permission-changing grant.'
+        }
+    }
     $rootSecurity.SetSecurityDescriptorSddlForm("O:${sandboxSid}D:P(A;;FA;;;BA)")
     if ((Get-AgentSandboxWorkspaceAclIssue @workspaceAclArgs) -notmatch 'owned by') {
         throw 'Workspace adoption accepted an untrusted owner.'
