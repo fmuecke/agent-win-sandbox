@@ -10,6 +10,8 @@ Git log.
 - Changed (breaking): Setup installs fresh only. Remove an existing
   installation with `Remove-AgentSandbox.ps1` first. Removal also cleans up
   after a failed setup.
+- Added: Setup installs the removal script in Program Files before provisioning
+  the account, so it is available for cleanup if setup fails later.
 - Fixed: Removal keeps the account until its network lock is removed.
 - Changed: After confirmation, setup makes you the owner of everything in an
   existing workspace and resets all its permissions. The workspace no longer

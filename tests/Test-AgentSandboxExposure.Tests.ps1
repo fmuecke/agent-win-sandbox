@@ -87,6 +87,7 @@ public static class AgentSandboxAssessmentNative {
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('exposure-regression-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $savedProfile = $env:USERPROFILE
+$savedAppData = $env:APPDATA
 $savedProxies = @{ HTTP_PROXY = $env:HTTP_PROXY; HTTPS_PROXY = $env:HTTPS_PROXY }
 $savedClaudeCode = $env:CLAUDECODE
 $failures = [Collections.Generic.List[string]]::new()
@@ -113,6 +114,7 @@ function Test-Case {
     $script:WorkspacePath = Join-Path $testRoot ([guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $script:WorkspacePath | Out-Null
     $env:USERPROFILE = Join-Path $testRoot 'empty-profile'
+    $env:APPDATA = Join-Path $testRoot 'empty-appdata'
     $env:HTTP_PROXY = $null
     $env:HTTPS_PROXY = $null
     $env:CLAUDECODE = $null
@@ -2096,6 +2098,7 @@ finally {
 }
 finally {
     $env:USERPROFILE = $savedProfile
+    $env:APPDATA = $savedAppData
     $env:HTTP_PROXY = $savedProxies.HTTP_PROXY
     $env:HTTPS_PROXY = $savedProxies.HTTPS_PROXY
     $env:CLAUDECODE = $savedClaudeCode

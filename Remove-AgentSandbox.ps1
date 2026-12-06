@@ -429,6 +429,18 @@ elseif (Test-Path $InstallRoot) {
             ((Get-Item -LiteralPath $InstallRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Refusing to remove an unexpected or linked Program Files directory: $InstallRoot"
         }
+        # A shell started in the installation can hold both working directories there.
+        $installPrefix = "$($InstallRoot.TrimEnd('\'))\"
+        $parent = Split-Path $InstallRoot -Parent
+        $location = Get-Location
+        if ($location.Provider.Name -eq 'FileSystem' -and
+            "$($location.ProviderPath.TrimEnd('\'))\".StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            Set-Location -LiteralPath $parent
+        }
+        $workingDirectory = [Environment]::CurrentDirectory
+        if ("$($workingDirectory.TrimEnd('\'))\".StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            [Environment]::CurrentDirectory = $parent
+        }
         Remove-Item -LiteralPath $InstallRoot -Recurse -Force
         Write-Removed $InstallRoot
     }

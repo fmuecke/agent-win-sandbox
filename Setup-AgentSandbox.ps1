@@ -29,9 +29,9 @@
       Objects merge by key; lists replace. Setup applies them with
       Apply-Config.ps1.
     - Setup installs fresh only. It stops if Agent Sandbox or the AgentSandbox
-      account exists: remove it with Remove-AgentSandbox.ps1 first. An existing
-      workspace folder is kept, but setup resets its owner and permissions
-      after confirmation.
+      account exists: run the installed Remove-AgentSandbox.ps1 first, or use
+      a copy from the matching release. Setup keeps an existing workspace and
+      resets its owner and permissions after confirmation.
     - Without -SandboxPath or a workspace in -ConfigFile, setup prompts for
       the workspace directory.
 #>
@@ -115,6 +115,7 @@ $InstalledConfigFile = Join-Path $InstallRoot 'config.json'
 $SettingsDefaultsSource = Join-Path $PSScriptRoot 'config\agent-sandbox.json'
 $ConfigFunctionsSource = Join-Path $PSScriptRoot 'bootstrap\AgentSandboxConfig.ps1'
 $ApplyConfigSource = Join-Path $PSScriptRoot 'Apply-Config.ps1'
+$RemoveSource = Join-Path $PSScriptRoot 'Remove-AgentSandbox.ps1'
 $LauncherSource = Join-Path $PSScriptRoot 'Start-AgentSandbox.ps1'
 $CheckerSource = Join-Path $PSScriptRoot 'Check-AgentSandbox.ps1'
 $ExposureCheckSource = Join-Path $PSScriptRoot 'Test-AgentSandboxExposure.ps1'
@@ -133,6 +134,7 @@ $ClaudeWrapperScript = Join-Path $BootstrapRoot 'claude-wrapper.ps1'
 $CopilotWrapperScript = Join-Path $BootstrapRoot 'copilot-wrapper.ps1'
 $ConfigFunctionsScript = Join-Path $BootstrapRoot 'AgentSandboxConfig.ps1'
 $ApplyConfigScript = Join-Path $InstallRoot 'Apply-Config.ps1'
+$RemoveScript = Join-Path $InstallRoot 'Remove-AgentSandbox.ps1'
 $LaunchAsInstallRoot = Join-Path $env:ProgramFiles 'launch-as'
 $LaunchAsExe = Join-Path $LaunchAsInstallRoot 'launch-as.exe'
 $LaunchAsAdminExe = Join-Path $LaunchAsInstallRoot 'launch-as-admin.exe'
@@ -748,7 +750,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 # Setup installs fresh only. It never reuses or updates an existing installation.
 if ((Test-Path -LiteralPath $InstallRoot) -or (Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue)) {
-    throw "Agent Sandbox is already installed ($InstallRoot or the '$UserName' account exists). Remove it with Remove-AgentSandbox.ps1, then run setup again."
+    throw "Agent Sandbox is already installed ($InstallRoot or the '$UserName' account exists). Run $RemoveScript if available, or use the remover from the matching trusted release. Then run setup again."
 }
 
 $callingUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name  # DOMAIN\user
@@ -786,11 +788,20 @@ if (Test-Path -LiteralPath $SandboxPath) {
     Write-Host "  using existing shared workspace: $SandboxPath" -ForegroundColor Yellow
 }
 
-# --- 1. Write configuration ---------------------------------------------------
-# config.json is the single source of truth for settings. It comes first, so
-# Remove-AgentSandbox.ps1 recognizes the installation if a later step fails.
-Write-Step "Writing sandbox configuration to Program Files"
+# --- 1. Install cleanup and write configuration -------------------------------
+# Stage the remover and its helper before recording state or provisioning the
+# account so the installed copy can clean up after a later step fails.
+Write-Step 'Installing the removal script and configuration in Program Files'
+if (-not (Test-Path -LiteralPath $RemoveSource -PathType Leaf)) {
+    throw "Removal script source not found: $RemoveSource"
+}
 Protect-AdminDirectory -Path $InstallRoot
+Protect-AdminDirectory -Path $BootstrapRoot
+Install-AgentSandboxProtectedFile -Destination $ConfigFunctionsScript -Source $ConfigFunctionsSource -UsersRights 'RX'
+Install-AgentSandboxProtectedFile -Destination $RemoveScript -Source $RemoveSource -UsersRights 'RX'
+Write-Host "  cleanup script for elevated PowerShell 7: $RemoveScript" -ForegroundColor Green
+
+# Record setup state before installing components so cleanup knows what to undo.
 $config = Merge-AgentSandboxSettings -Base $settings -Override @{
     setup = [ordered]@{
         version              = $Version
@@ -990,12 +1001,10 @@ else {
 # Lock them admin-write / Users-RX so the agent cannot rewrite launch code.
 Write-Step "Copying trusted launch artifacts to Program Files"
 
-# The install root was protected in step 1.
-Protect-AdminDirectory -Path $BootstrapRoot
+# The install and bootstrap directories were protected in step 1.
 $launchArtifacts = @(
     [pscustomobject]@{ Name = 'launcher'; Source = $LauncherSource; Destination = $LauncherScript },
     [pscustomobject]@{ Name = 'configuration apply command'; Source = $ApplyConfigSource; Destination = $ApplyConfigScript },
-    [pscustomobject]@{ Name = 'configuration functions'; Source = $ConfigFunctionsSource; Destination = $ConfigFunctionsScript },
     [pscustomobject]@{ Name = 'checker'; Source = $CheckerSource; Destination = $CheckerScript },
     [pscustomobject]@{ Name = 'exposure diagnostic'; Source = $ExposureCheckSource; Destination = $ExposureCheckScript },
     [pscustomobject]@{ Name = 'shell initializer'; Source = $ShellInitSource; Destination = $ShellInitScript },

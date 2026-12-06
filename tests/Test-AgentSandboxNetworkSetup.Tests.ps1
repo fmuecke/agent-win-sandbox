@@ -94,6 +94,46 @@ if ($source -match 'wfp-lock\S*\s+(apply|verify)|\$WfpLockExe\s+(apply|verify)|a
 if ($source -notmatch '& \$ApplyConfigSource') { throw 'Setup does not run Apply-Config.' }
 Write-Output 'PASS: setup delegates to Apply-Config'
 
+# Cleanup must be runnable before Setup records state or creates the account.
+$installCleanup = Get-ScriptSection -Source $source -StartMarker '# --- 1. ' -EndMarker '# --- 1a.'
+& {
+    $InstallRoot = 'C:\Program Files\fixture'
+    $BootstrapRoot = Join-Path $InstallRoot 'bootstrap'
+    $ConfigFunctionsScript = Join-Path $BootstrapRoot 'AgentSandboxConfig.ps1'
+    $RemoveScript = Join-Path $InstallRoot 'Remove-AgentSandbox.ps1'
+    $InstalledConfigFile = Join-Path $InstallRoot 'config.json'
+    $ConfigFunctionsSource = Join-Path $PSScriptRoot '..\bootstrap\AgentSandboxConfig.ps1'
+    $RemoveSource = Join-Path $PSScriptRoot '..\Remove-AgentSandbox.ps1'
+    $settings = @{ workspace = 'C:\AgentSandbox' }
+    $events = [Collections.Generic.List[string]]::new()
+
+    function Write-Step { }
+    function Write-Host { }
+    function Protect-AdminDirectory {
+        param($Path)
+        if ($Path -notin $InstallRoot, $BootstrapRoot) { throw "Unexpected directory: $Path" }
+        $events.Add($Path)
+    }
+    function Install-AgentSandboxProtectedFile {
+        param($Destination, $Source, $Content, $UsersRights)
+        if ($UsersRights -ne 'RX') { throw "Unexpected access for $Destination" }
+        if (($Destination -eq $ConfigFunctionsScript -and $Source -eq $ConfigFunctionsSource) -or
+            ($Destination -eq $RemoveScript -and $Source -eq $RemoveSource) -or
+            ($Destination -eq $InstalledConfigFile -and $Content)) {
+            $events.Add($Destination)
+            return
+        }
+        throw "Unexpected installation: $Destination"
+    }
+
+    & $installCleanup
+    $expected = $InstallRoot, $BootstrapRoot, $ConfigFunctionsScript, $RemoveScript, $InstalledConfigFile
+    if (($events -join '|') -ne ($expected -join '|')) {
+        throw "Setup must install the protected cleanup script and helper before config.json. Got: $events"
+    }
+    Write-Output 'PASS: setup installs cleanup before writing configuration'
+}
+
 # Exercise only installation orchestration; all host mutations are mocked.
 $installNetwork = Get-ScriptSection -Source $source -StartMarker '# --- 1c.' -EndMarker '# --- 1d.'
 & {

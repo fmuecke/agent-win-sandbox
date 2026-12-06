@@ -94,7 +94,7 @@ Run once from PowerShell 7, using the account that will normally launch the sand
 .\Setup-AgentSandbox.ps1 -ProxyPort 8080
 ```
 
-Run setup and removal only from a reviewed release or a clone the agent cannot write. An elevated script in an agent-writable checkout runs whatever the agent changed in it, with administrator rights. Setup refuses to run from inside the workspace.
+Run setup and any source copy of the removal script from a reviewed release or a clone the agent cannot write. An elevated script in an agent-writable checkout runs whatever the agent changed in it, with administrator rights. Setup refuses to run from inside the workspace.
 
 Setup optionally deploys the Claude Code managed settings to `C:\Program Files\ClaudeCode\managed-settings.json`; it asks before replacing an existing file because this policy is machine-wide and shared by every Claude Code user. 
 It downloads and hash-verifies the `launch-as` package, then lets `launch-as-admin` install the broker and all command-line tools together under `C:\Program Files\launch-as`. It also installs pinned `wfp-lock` and `allowproxy` binaries under protected `C:\Program Files\agent-win-sandbox`, writes the protected `config.json`, and runs `Apply-Config.ps1` to apply the per-user WFP lock. The launcher passes the proxy policy directly to `allowproxy -config-json`, derived from `config.json`. Background mode keeps a temporary JSON and PID file beside `allowproxy\allowproxy.exe` until the proxy stops; no separate policy file is maintained.
@@ -196,10 +196,10 @@ The pane becomes the `AgentSandbox` console; run `claude`, `copilot`, or `devshe
 
 ## Removal
 
-Run from an elevated PowerShell 7 session:
+From an elevated PowerShell 7 session, run the installed removal script:
 
 ```powershell
-.\Remove-AgentSandbox.ps1
+& 'C:\Program Files\agent-win-sandbox\Remove-AgentSandbox.ps1'
 ```
 
 This stops the proxy and removes the account's WFP lock, user and profile, installed sandbox files, broker enrollment, shortcut, and installed `wfp-lock` and `allowproxy` executables.

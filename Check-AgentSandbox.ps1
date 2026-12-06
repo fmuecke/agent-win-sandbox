@@ -81,6 +81,7 @@ $AllowProxyVersion = 'v0.4.0'
 $ToolsRoot = Split-Path $ConfigFile -Parent
 $ConfigFunctionsScript = Join-Path (Join-Path $ToolsRoot 'bootstrap') 'AgentSandboxConfig.ps1'
 $ApplyConfigScript = Join-Path $ToolsRoot 'Apply-Config.ps1'
+$RemoveScript = Join-Path $ToolsRoot 'Remove-AgentSandbox.ps1'
 $WfpLockExe = Join-Path $ToolsRoot 'wfp-lock.exe'
 $AllowProxyStateRoot = Join-Path $ToolsRoot 'allowproxy'
 $AllowProxyExe = Join-Path $AllowProxyStateRoot 'allowproxy.exe'
@@ -487,6 +488,15 @@ if (Test-Path $LauncherScript) {
 }
 else {
     Fail "Launcher missing: $LauncherScript - run setup."
+}
+
+if (Test-Path -LiteralPath $RemoveScript -PathType Leaf) {
+    Pass "Removal script present: $RemoveScript"
+    Test-AdminWriteOnlyPath -Path $RemoveScript -Description 'Removal script' -UserName $UserName
+    Test-AdminOwner -Path $RemoveScript -Description 'Removal script'
+}
+else {
+    Fail "Removal script missing: $RemoveScript"
 }
 
 if (Test-Path $LaunchAsExe) {

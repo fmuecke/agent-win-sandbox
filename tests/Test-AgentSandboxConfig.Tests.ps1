@@ -263,6 +263,7 @@ try {
         CheckerScript         = 'Check-AgentSandbox.ps1'
         ExposureCheckScript   = 'Test-AgentSandboxExposure.ps1'
         ApplyConfigScript     = 'Apply-Config.ps1'
+        RemoveScript          = 'Remove-AgentSandbox.ps1'
         WfpLockExe            = 'wfp-lock.exe'
         AllowProxyExe         = 'allowproxy\allowproxy.exe'
         AllowProxyStateRoot   = 'allowproxy'

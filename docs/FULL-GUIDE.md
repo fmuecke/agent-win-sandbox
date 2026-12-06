@@ -193,11 +193,15 @@ multiple sessions share the proxy.
 
 ## Removal
 
-Run from an elevated PowerShell:
+From an elevated PowerShell 7 session, run the installed removal script:
 
 ```powershell
-.\Remove-AgentSandbox.ps1
+& 'C:\Program Files\agent-win-sandbox\Remove-AgentSandbox.ps1'
 ```
+
+Setup installs the remover and its helper before provisioning the account or
+network controls. If the installed script is missing, use the copy from the
+matching trusted release.
 
 This removes the sandbox account and profile, including its per-user agent
 installs, settings, and Copilot PAT environment variable. It also removes
