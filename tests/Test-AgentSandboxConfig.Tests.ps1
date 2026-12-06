@@ -140,6 +140,34 @@ try {
     }
     Write-Output 'PASS: settings hash'
 
+    # Validate the root ACL with synthetic descriptors. No filesystem permissions change.
+    $installerSid = 'S-1-5-21-1-2-3-1001'
+    $sandboxSid = 'S-1-5-21-1-2-3-1002'
+    $rootSecurity = [Security.AccessControl.DirectorySecurity]::new()
+    $rootAccess = '0x{0:x}' -f [int]$AgentSandboxWorkspaceRootAccess
+    $rootSecurity.SetSecurityDescriptorSddlForm("O:${installerSid}D:P(A;;$rootAccess;;;$sandboxSid)(A;OICIIO;0x1301bf;;;$sandboxSid)")
+    $workspaceAclArgs = @{ Acl = $rootSecurity; Path = 'C:\AgentSandbox'; InstallerSid = $installerSid }
+    $issue = Get-AgentSandboxWorkspaceAclIssue @workspaceAclArgs -RequireProvisionedAcl
+    if ($issue) { throw "Provisioned root rights were rejected: $issue" }
+    if (-not ($AgentSandboxWorkspaceRootAccess -band [Security.AccessControl.FileSystemRights]::CreateDirectories)) {
+        throw 'The sandbox account must be able to create directories under the workspace root.'
+    }
+    foreach ($access in '0x2', '0x100', '0x40000000', '0x10000') {
+        $rootSecurity.SetSecurityDescriptorSddlForm("O:${installerSid}D:P(A;;$access;;;$sandboxSid)")
+        if (-not (Get-AgentSandboxWorkspaceAclIssue @workspaceAclArgs -RequireProvisionedAcl)) {
+            throw "Unexpected root access was accepted: $access"
+        }
+    }
+    $rootSecurity.SetSecurityDescriptorSddlForm("O:${sandboxSid}D:P(A;;FA;;;BA)")
+    if ((Get-AgentSandboxWorkspaceAclIssue @workspaceAclArgs) -notmatch 'owned by') {
+        throw 'Workspace adoption accepted an untrusted owner.'
+    }
+    $rootSecurity.SetSecurityDescriptorSddlForm("O:${installerSid}D:P(A;;WD;;;$sandboxSid)")
+    if ((Get-AgentSandboxWorkspaceAclIssue @workspaceAclArgs) -notmatch 'can change') {
+        throw 'Workspace adoption accepted untrusted permission changes.'
+    }
+    Write-Output 'PASS: workspace root ACL and adoption policy'
+
     # Setup precedence: defaults < -ConfigFile < -SandboxPath/-ProxyPort.
     $setupSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Setup-AgentSandbox.ps1') -Raw
     $ast = [Management.Automation.Language.Parser]::ParseInput($setupSource, [ref]$null, [ref]$null)

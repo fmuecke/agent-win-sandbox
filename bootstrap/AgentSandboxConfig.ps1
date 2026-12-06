@@ -198,7 +198,7 @@ function Test-AgentSandboxSettings {
 # --- Workspace ----------------------------------------------------------------
 # Setup changes the workspace ACL elevated, so no one but administrators and the
 # installing user may be able to replace a folder above the workspace with a
-# link. AgentSandbox cannot delete, rename or re-permission the workspace
+# link. AgentSandbox cannot delete, rename, relink or re-permission the workspace
 # itself; the launcher refuses it if it has become a link.
 $AgentSandboxWorkspaceAdminSids = @(
     'S-1-5-32-544',    # Administrators
@@ -209,6 +209,10 @@ $AgentSandboxWorkspaceAdminSids = @(
 # entries, such as the workspace below it.
 $AgentSandboxControlRights = [Security.AccessControl.FileSystemRights]'Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
 $AgentSandboxGenericAllRight = 0x10000000
+# File creation and WriteData share an access bit. Either that bit or
+# WriteAttributes permits setting a reparse point on the directory itself.
+$AgentSandboxWorkspaceRootAccess = [Security.AccessControl.FileSystemRights]'ReadAndExecute, CreateDirectories, Synchronize'
+$AgentSandboxWorkspaceReparseRights = [Security.AccessControl.FileSystemRights]'WriteData, WriteAttributes'
 # Any change to an admin-only directory or its entries.
 $AgentSandboxWriteRights = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
 $AgentSandboxGenericWriteRights = 0x50000000    # GENERIC_ALL | GENERIC_WRITE
@@ -281,13 +285,52 @@ function Install-AgentSandboxProtectedFile {
     }
 }
 
+# Validates the owner and DACL from a path preflight or the handle setup uses.
+function Get-AgentSandboxWorkspaceAclIssue {
+    param(
+        [Security.AccessControl.DirectorySecurity]$Acl,
+        [string]$Path,
+        [string]$InstallerSid,
+        [switch]$Ancestor,
+        [switch]$RequireProvisionedAcl
+    )
+
+    $trustedSids = @($AgentSandboxWorkspaceAdminSids) + $InstallerSid
+    $ownerSid = $Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -notin $trustedSids) {
+        return "$Path is owned by $ownerSid, not by an administrator or the installing user."
+    }
+
+    $rights = $AgentSandboxControlRights
+    $genericRights = $AgentSandboxGenericAllRight
+    if ($Ancestor) {
+        if (-not (Split-Path -Path $Path -Parent)) {
+            # A volume root cannot be deleted or renamed, so DELETE on it is harmless.
+            $rights = $rights -band -bnot [Security.AccessControl.FileSystemRights]::Delete
+        }
+    }
+    elseif ($RequireProvisionedAcl) {
+        $rights = $rights -bor $AgentSandboxWorkspaceReparseRights
+        $genericRights = $AgentSandboxGenericWriteRights
+        if (-not $Acl.AreAccessRulesProtected) {
+            return "$Path inherits permissions from its parent instead of the permissions setup writes."
+        }
+    }
+    else {
+        # Older Modify grants can be reset. A handle that can change the DACL
+        # or take ownership would retain those rights after the reset.
+        $rights = [Security.AccessControl.FileSystemRights]'ChangePermissions, TakeOwnership'
+    }
+    return Get-AgentSandboxControlAceIssue -Acl $Acl -TrustedSids $trustedSids -Path $Path -Rights $rights -GenericRights $genericRights
+}
+
 # Returns why the workspace path is unsafe, or $null. Every existing folder on
 # the path must be a plain directory owned by an administrator or the installing
 # user. Only they may re-permission or take ownership of the workspace, and
 # only they may also delete or rename a folder above it or its entries.
 # -AllowMissing accepts a workspace that does not exist yet.
-# -RequireProvisionedAcl requires what setup writes: the workspace passes the
-# test for folders above it and does not inherit its DACL.
+# -RequireProvisionedAcl also checks the root DACL is protected and denies
+# control of the root itself, including the rights to set a reparse point.
 function Get-AgentSandboxWorkspaceIssue {
     param(
         [string]$Path,
@@ -297,14 +340,11 @@ function Get-AgentSandboxWorkspaceIssue {
     )
 
     $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd('\')
-    $trustedSids = @($AgentSandboxWorkspaceAdminSids) + $InstallerSid
-    $missing = $false
     for ($current = $fullPath; $current; $current = Split-Path -Path $current -Parent) {
         # Only "not found" means missing; any other lookup error fails the check.
         try { $attributes = [IO.File]::GetAttributes($current) }
         catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
             if (-not $AllowMissing) { return "$current does not exist." }
-            $missing = $true
             continue
         }
         catch { return "Cannot inspect ${current}: $($_.Exception.Message)" }
@@ -314,26 +354,9 @@ function Get-AgentSandboxWorkspaceIssue {
         if (-not ($attributes -band [IO.FileAttributes]::Directory)) { return "$current is not a directory." }
         try { $acl = Get-Acl -LiteralPath $current -ErrorAction Stop }
         catch { return "Cannot read the permissions of ${current}: $($_.Exception.Message)" }
-        $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-        if ($ownerSid -notin $trustedSids) {
-            return "$current is owned by $ownerSid, not by an administrator or the installing user."
-        }
-        $rights = $AgentSandboxControlRights
-        if ($current -eq $fullPath -and -not $RequireProvisionedAcl) {
-            # Setup replaces the workspace's DACL, so earlier Modify grants are
-            # fine. An open handle that can change the DACL would keep that
-            # right after the reset.
-            $rights = [Security.AccessControl.FileSystemRights]'ChangePermissions, TakeOwnership'
-        }
-        elseif (-not (Split-Path -Path $current -Parent)) {
-            # A volume root cannot be deleted or renamed, so DELETE on it is harmless.
-            $rights = $rights -band -bnot [Security.AccessControl.FileSystemRights]::Delete
-        }
-        $issue = Get-AgentSandboxControlAceIssue -Acl $acl -TrustedSids $trustedSids -Path $current -Rights $rights
+        $issue = Get-AgentSandboxWorkspaceAclIssue -Acl $acl -InstallerSid $InstallerSid -Path $current `
+            -Ancestor:($current -ne $fullPath) -RequireProvisionedAcl:$RequireProvisionedAcl
         if ($issue) { return $issue }
-        if ($current -eq $fullPath -and $RequireProvisionedAcl -and -not $acl.AreAccessRulesProtected) {
-            return "$fullPath inherits permissions from its parent instead of the permissions setup writes."
-        }
     }
     return $null
 }

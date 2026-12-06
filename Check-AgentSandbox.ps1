@@ -448,12 +448,12 @@ else {
         Fail "Workspace root is not as provisioned: $workspaceIssue Remove Agent Sandbox, then run setup again."
     }
     else {
-        Pass "Workspace is a plain directory; '$UserName' cannot delete, rename or re-permission it."
+        Pass "Workspace is a plain directory protected from deletion, renaming, relinking and permission changes by '$UserName'."
     }
     $acl = Get-Acl $SandboxPath
     $userAce = $acl.Access | Where-Object { (Get-IdentitySidValue -Identity $_.IdentityReference) -eq $u.SID.Value }
     if ($userAce | Where-Object { $_.FileSystemRights -match 'Modify|FullControl|Write' }) {
-        Pass "'$UserName' has write access to the workspace (and sub-repos, via inheritance)."
+        Pass "'$UserName' has write access to workspace contents via inheritance."
     }
     else {
         Fail "'$UserName' lacks write access to the workspace - Claude can't edit code."

@@ -13,7 +13,8 @@ Git log.
 - Fixed: Removal keeps the account until its network lock is removed.
 - Changed: After confirmation, setup makes you the owner of everything in an
   existing workspace and resets all its permissions. The workspace no longer
-  inherits permissions; `AgentSandbox` cannot delete, rename or re-permission it.
+  inherits permissions. `AgentSandbox` cannot delete, rename, relink or
+  re-permission it. Create new files inside workspace subdirectories.
 - Changed: Setup refuses a workspace that someone else owns or may
   re-permission, and a workspace that overlaps the setup files.
 - Fixed: Setup resets Program Files permissions and stops on ACL errors.

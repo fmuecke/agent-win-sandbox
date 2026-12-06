@@ -246,6 +246,13 @@ public static class AgentSandboxWorkspaceAcl
         IntPtr allocationSize, uint fileAttributes, uint share, uint disposition, uint options, IntPtr eaBuffer, uint eaLength);
     [DllImport("ntdll.dll")]
     static extern int NtSetSecurityObject(SafeFileHandle handle, uint info, byte[] descriptor);
+    [DllImport("advapi32.dll")]
+    static extern uint GetSecurityInfo(SafeFileHandle handle, int objectType, uint info,
+        IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+    [DllImport("advapi32.dll")]
+    static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr memory);
     [DllImport("ntdll.dll")]
     static extern int RtlAdjustPrivilege(int privilege, [MarshalAs(UnmanagedType.U1)] bool enable,
         [MarshalAs(UnmanagedType.U1)] bool currentThread, [MarshalAs(UnmanagedType.U1)] out bool wasEnabled);
@@ -259,6 +266,7 @@ public static class AgentSandboxWorkspaceAcl
     const uint Share = 0x1 | 0x2;    // read | write, no delete
     const uint SynchronousIo = 0x20, BackupIntent = 0x4000, OpenReparsePoint = 0x200000;
     const uint ReparsePointAttribute = 0x400, DirectoryAttribute = 0x10;
+    const uint OwnerAndDacl = 0x1 | 0x4;
     const int StatusDeletePending = unchecked((int)0xC0000056);
 
     static void Check(int status, string what)
@@ -332,12 +340,27 @@ public static class AgentSandboxWorkspaceAcl
         return names;
     }
 
+    static byte[] GetSecurity(SafeFileHandle handle, string path)
+    {
+        IntPtr descriptor;
+        uint error = GetSecurityInfo(handle, 1 /* SE_FILE_OBJECT */, OwnerAndDacl,
+            IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out descriptor);
+        if (error != 0) { throw new Win32Exception((int)error, "Could not read the owner and permissions of " + path); }
+        try
+        {
+            byte[] bytes = new byte[GetSecurityDescriptorLength(descriptor)];
+            Marshal.Copy(descriptor, bytes, 0, bytes.Length);
+            return bytes;
+        }
+        finally { LocalFree(descriptor); }
+    }
+
     // Writes the descriptor as given. Windows drops the DACL's auto-inherited
     // flag, which only its own propagation sets; the ACEs stay marked inherited,
     // so later changes to the root still propagate to them.
     static void SetSecurity(SafeFileHandle handle, byte[] descriptor, string path)
     {
-        Check(NtSetSecurityObject(handle, 0x1 | 0x4 /* OWNER | DACL */, descriptor), "Could not set permissions on " + path);
+        Check(NtSetSecurityObject(handle, OwnerAndDacl, descriptor), "Could not set permissions on " + path);
     }
 
     static void ResetChildren(SafeFileHandle directory, string path, byte[] folder, byte[] file, List<string> skipped)
@@ -384,7 +407,7 @@ public static class AgentSandboxWorkspaceAcl
     }
 
     // Returns the entries left unchanged, each with the reason.
-    public static List<string> Reset(string path, byte[] root, byte[] folder, byte[] file)
+    public static List<string> Reset(string path, byte[] root, byte[] folder, byte[] file, Action<byte[]> validateRoot)
     {
         bool backupWasEnabled, restoreWasEnabled, ignored;
         Check(RtlAdjustPrivilege(17 /* SeBackupPrivilege */, true, false, out backupWasEnabled), "Could not enable SeBackupPrivilege");
@@ -403,6 +426,7 @@ public static class AgentSandboxWorkspaceAcl
                     if (!string.Equals(resolved, path, StringComparison.OrdinalIgnoreCase)) {
                         throw new InvalidOperationException("Refusing to change permissions: workspace " + path + " resolves to " + resolved + " through a link.");
                     }
+                    validateRoot(GetSecurity(handle, path));
                     List<string> skipped = new List<string>();
                     SetSecurity(handle, root, path);
                     ResetChildren(handle, path, folder, file, skipped);
@@ -455,21 +479,27 @@ function ConvertTo-SecurityDescriptorBytes {
     $descriptor.GetBinaryForm($bytes, 0)
     return , $bytes
 }
-# The calling user owns everything. Root: AgentSandbox may add and remove
-# entries but not delete, rename, relink or re-permission it. Contents: Modify
-# for AgentSandbox and the calling user, inherited from the root. Returns the
-# entries left unchanged, each with the reason.
+# The calling user owns everything. AgentSandbox may create subdirectories at
+# the root and has Modify on children. Returns the entries left unchanged.
 function Reset-WorkspaceAcl {
     param([string]$Path, [string]$CallingUserSid, [string]$SandboxSid)
 
     Add-WorkspaceAclType
     $modify = '0x1301bf'
-    $rootModify = '0x1201bf'    # Modify without DELETE, which would allow a rename
+    $rootAccess = '0x{0:x}' -f [int]$AgentSandboxWorkspaceRootAccess
     $owner = "O:$CallingUserSid"
-    $root = ConvertTo-SecurityDescriptorBytes "${owner}D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;$modify;;;$CallingUserSid)(A;;$rootModify;;;$SandboxSid)(A;OICIIO;$modify;;;$SandboxSid)"
+    $root = ConvertTo-SecurityDescriptorBytes "${owner}D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;$modify;;;$CallingUserSid)(A;;$rootAccess;;;$SandboxSid)(A;OICIIO;$modify;;;$SandboxSid)"
     $folder = ConvertTo-SecurityDescriptorBytes "${owner}D:AI(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;$modify;;;$CallingUserSid)(A;OICIID;$modify;;;$SandboxSid)"
     $file = ConvertTo-SecurityDescriptorBytes "${owner}D:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;$modify;;;$CallingUserSid)(A;ID;$modify;;;$SandboxSid)"
-    return [AgentSandboxWorkspaceAcl]::Reset([IO.Path]::GetFullPath($Path).TrimEnd('\'), $root, $folder, $file)
+    $validateRoot = [Action[byte[]]]{
+        param([byte[]]$Descriptor)
+
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetSecurityDescriptorBinaryForm($Descriptor)
+        $issue = Get-AgentSandboxWorkspaceAclIssue -Acl $acl -Path $Path -InstallerSid $CallingUserSid
+        if ($issue) { throw "Refusing to use the opened workspace: $issue" }
+    }
+    return [AgentSandboxWorkspaceAcl]::Reset([IO.Path]::GetFullPath($Path).TrimEnd('\'), $root, $folder, $file, $validateRoot)
 }
 function Get-IdentitySidValue {
     param([Security.Principal.IdentityReference]$Identity)
@@ -897,8 +927,8 @@ $workspaceIssue = Get-AgentSandboxWorkspaceIssue -Path $SandboxPath -InstallerSi
 if ($workspaceIssue) {
     throw "The workspace is not as provisioned: $workspaceIssue Review it, then run setup again."
 }
-Write-Host "  made $callingUser the owner and granted Modify to $callingUser and $UserName" -ForegroundColor Green
-Write-Host "  $UserName cannot delete, rename or re-permission the workspace folder itself" -ForegroundColor Green
+Write-Host "  made $callingUser the owner and granted $UserName Modify on the workspace contents" -ForegroundColor Green
+Write-Host "  $UserName can create subdirectories at the workspace root. Create new files inside a subdirectory." -ForegroundColor Green
 if ($unchanged) {
     # Hard-linked files share their permissions with a name outside the workspace.
     Write-Warning "Left $($unchanged.Count) item(s) with their old permissions; $UserName may lack access to them:"

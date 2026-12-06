@@ -62,9 +62,12 @@ Setup creates `AgentSandbox` when absent and:
 
 Setup replaces the workspace permissions. Only Administrators, SYSTEM, you, and
 `AgentSandbox` keep access, and nothing is inherited from the parent folder.
-`AgentSandbox` can modify everything inside the workspace, including files
-directly in it. It cannot delete, rename, or re-permission the workspace
-folder itself.
+`AgentSandbox` can create subdirectories at the workspace root, edit existing
+root files in place, and modify files anywhere inside subdirectories. Keep
+repositories in subdirectories so tools can create files and save by
+replacement. Windows uses the file-creation permission for setting reparse
+points too. The root is protected from deletion, renaming, relinking, and
+permission changes by `AgentSandbox`.
 
 If the workspace folder already exists, setup asks before it resets it. It
 then makes you the owner of every file and folder in it and replaces their
@@ -78,8 +81,8 @@ permissions with the ones inherited from the workspace. Setup:
   permissions with a file outside the workspace;
 - refuses a workspace that is a link, or lies under a link or a folder that
   someone other than Administrators, SYSTEM, or you could replace;
-- refuses a workspace that someone else owns or may re-permission, because
-  a handle they already hold would keep that right after the reset;
+- checks the owner and permissions on the same workspace handle it resets,
+  and refuses a workspace that someone else owns or may re-permission;
 - refuses a workspace that contains the setup files or lies inside them,
   because setup copies those files into Program Files after the reset.
 
