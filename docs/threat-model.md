@@ -144,8 +144,10 @@ Limitations:
 
 ### Fixed writable workspace
 
-Setup grants `AgentSandbox` Modify access to the configured workspace, normally
-`C:\AgentSandbox`.
+Setup gives `AgentSandbox` write access to workspace contents, normally under
+`C:\AgentSandbox`, and protects the workspace root from replacement by the
+sandbox user. See [workspace protection](FULL-GUIDE.md#workspace-protection)
+for the root and child permissions.
 
 Security effect:
 
@@ -154,9 +156,23 @@ Security effect:
 
 Limitations:
 
-- The agent can modify or delete anything in that workspace.
+- Treat repositories and other files in writable workspace subdirectories as
+  agent-controlled. The root itself is protected.
 - There is no per-repo, per-command, or read-only mode in the current
   PowerShell implementation.
+
+### Filesystem access restrictions
+
+The launcher uses `launch-as --restrict-access`. The broker applies a
+write-restricted token and temporary folder ACL rules before starting the
+agent session. In ordinary path-based use, the sandbox user's profile,
+workspace, and accessible Windows and Program Files locations remain
+available under their existing permissions. This is not a guarantee that every
+read or write stays inside the workspace.
+
+See the [launch-as filesystem contract](https://github.com/fmuecke/launch-as/blob/v1.5.0/README.md#launch)
+for the exact coverage and session lifecycle. The agent still shares the
+Windows kernel; use a VM if you need a separate kernel boundary.
 
 ### Protected control plane
 
@@ -395,17 +411,16 @@ Recommended operating model:
 
 ## Not Protected: Use Stronger Isolation
 
-The sandbox user can fully control its workspace and use every credential in its
-profile. Allowed HTTPS can exfiltrate data; the WFP lock restricts direct
+The sandbox user can control writable workspace contents and use credentials in
+its own profile. Allowed HTTPS can exfiltrate data; the WFP lock restricts direct
 TCP/UDP attributed to the sandbox account. A reachable local
 proxy, broker, container daemon, or VM network path may connect under another
 identity.
 
 Machine-wide tools, extensions, compilers, package managers, build scripts, and
 test runners are trusted to the extent normal Users can run them. This project
-does not provide a restricted token, capability SID, per-command ACL refresh,
-network allowlist, process supervisor, job-object cleanup, memory limit, or
-automatic rollback. Local administrators, kernel exploits, endpoint-security
+does not provide a per-command policy refresh, resource quotas, or automatic
+rollback. The filesystem and network restrictions described above still apply. Local administrators, kernel exploits, endpoint-security
 bypasses, and host compromise defeat the model.
 
 Use a disposable VM, isolated build host, devcontainer, or remote sandbox for
