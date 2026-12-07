@@ -89,9 +89,9 @@ permissions with the ones inherited from the workspace. Setup:
 Programs that already have a file in the workspace open keep the access they
 were granted. Close other programs using the workspace before setup.
 
-Setup only runs on a machine without Agent Sandbox, so no elevated script
-touches the workspace while an `AgentSandbox` account exists. The launcher and
-checker refuse a workspace that has become a link or lost these permissions.
+Fresh setup requires that no Agent Sandbox installation exists. Use the update
+procedure for an existing installation. The launcher and checker refuse a
+workspace that fails the current path or root permission checks.
 
 Optional policy deployment writes
 `C:\Program Files\ClaudeCode\managed-settings.json`, makes it admin-write /
@@ -113,6 +113,18 @@ and managed-settings rules.
 | Permission prompts | Unreviewed command execution | Claude Code |
 | Logon hardening | Network/RDP logon as the sandbox user | Windows user rights |
 | Network lock and proxy | Direct outbound TCP/UDP and unlisted destinations | WFP and `allowproxy` |
+
+## Try it in Windows Sandbox
+
+With Windows Sandbox enabled, run `.\Run-Demo.ps1` from PowerShell 7. The demo
+opens a disposable guest and starts an Agent Sandbox terminal there. Git,
+Visual Studio, and agent sign-ins are not preconfigured. Try `sandbox-help`
+to list commands or `sandbox-exposure` to inspect the session. Closing the
+guest discards it without changing host accounts or policies. The generated
+package and `.wsb` file remain under `dist\demo-runs`.
+
+Use `-ProxyPort` if the demo needs another port, or `-PrepareOnly` to generate
+the configuration without opening the guest.
 
 ## Prerequisites
 
@@ -158,20 +170,22 @@ remove it.
 
 ## Setup
 
-Run from an elevated PowerShell:
+Run Setup from a trusted copy that the sandbox agent cannot modify. An elevated
+script runs with administrator rights, including any changes made to it. Do
+not keep the setup files in the sandbox workspace.
+
+Run from PowerShell 7 using the Windows account that will normally launch
+Agent Sandbox. Setup requests elevation if needed:
 
 ```powershell
 .\Setup-AgentSandbox.ps1
 ```
 
-Setup prompts for the workspace base (Enter accepts `C:\dev`), confirmation to
-reset an existing workspace, and optional managed-settings deployment. It
-installs and enrolls the broker-managed account without displaying its password.
-Use `-Update` with an existing protected workspace to keep the account and
-profile. Close active Agent Sandbox sessions first.
-Setup backs up the config under Program Files, updates the installed tools and
-scripts, and applies the current network settings. Rerun `-Update` after a
-failure. See [Update an installation](../README.md#update-an-installation).
+Setup prompts for the workspace folder (default `C:\AgentSandbox`),
+confirmation to reset an existing workspace, and optional managed-settings
+deployment. It installs and enrolls the broker-managed account without
+displaying its password. For an existing installation, see
+[Update an installation](#update-an-installation).
 
 Start the sandbox:
 
@@ -193,6 +207,81 @@ For daily use, start the shortcut or launcher from the same account that ran
 setup. The broker starts the enrolled console in the same pane without a
 password prompt. The shell verifies the WFP lock before accepting agent work;
 multiple sessions share the proxy.
+
+### Use a terminal inside your IDE
+
+Open a PowerShell 7 pane in Windows Terminal, VS Code, or Visual Studio and run
+the same `Start-AgentSandbox.ps1` command shown above. Only that pane becomes
+the Agent Sandbox session. The IDE and its other terminals still run under
+your normal Windows account.
+
+### Check the session's exposure
+
+`sandbox-exposure` reports what the current session can access; it does not
+enforce isolation. By default the wrapper treats the workspace and sandbox
+profile as allowed. The JSON report is written under
+`%LOCALAPPDATA%\agent-win-sandbox\Reports` for the account running the check.
+Use `sandbox-exposure -Markdown` to also save a Markdown report. Reports
+created inside the sandbox are accessible to that account.
+
+## Update an installation
+
+Close all Agent Sandbox terminals. Run Setup from a trusted copy with the
+same Windows account that originally installed the sandbox:
+
+```powershell
+.\Setup-AgentSandbox.ps1 -Update
+```
+
+The update preserves the sandbox account, profile, workspace, and current
+settings. It saves a `config.backup-*.json` copy under
+`C:\Program Files\agent-win-sandbox` and prints its path. It updates the
+installed scripts and network tools, reuses a matching `launch-as` broker,
+and upgrades an older one only if Setup installed it and AgentSandbox is its
+sole enrolled account. Manage shared brokers separately. If the broker is newer
+than the supported pin, use a Setup release that supports it.
+
+An older workspace root with inheritable Modify permissions is migrated
+without resetting its contents. If an update fails, fix the reported error
+and rerun `-Update`. Wait for Setup to finish before running
+`Apply-Config.ps1` separately.
+
+## Configuration
+
+Settings live in `C:\Program Files\agent-win-sandbox\config.json` and require
+administrator rights to edit. For a fresh install, Setup merges the defaults
+in `config\agent-sandbox.json`, then `-ConfigFile`, then `-SandboxPath` and
+`-ProxyPort`. Objects merge key by key; lists are replaced.
+
+A minimal override for the proxy destinations:
+
+```json
+{
+  "proxy": {
+    "allowedHosts": ["api.anthropic.com:443", "claude.ai:443"]
+  }
+}
+```
+
+Save the override as `my-sandbox.json` and use
+`.\Setup-AgentSandbox.ps1 -ConfigFile .\my-sandbox.json` for a fresh install.
+See the [default config](../config/agent-sandbox.json) for the full shape.
+The default allowlist is intentionally small; sign-in, updates, or package
+feeds may require additional reviewed destinations. See the
+[network boundary](threat-model.md#proxy-settings-and-strict-egress) before
+adding a direct endpoint.
+
+For an existing installation, edit the installed config as administrator,
+leave the generated `setup` section unchanged, close all Agent Sandbox
+sessions, and apply the settings from PowerShell 7:
+
+```powershell
+& "$env:ProgramFiles\agent-win-sandbox\Apply-Config.ps1"
+```
+
+The launcher refuses to start while settings are unapplied. To change the
+workspace path, remove the installation and run fresh Setup. Removal leaves
+the old workspace in place.
 
 ## Removal
 
@@ -244,9 +333,10 @@ user-owned fine-grained `Copilot Requests` permission and set a short expiry.
 
 ## Limitations
 
-- The boundary is the default Windows profile ACL. A correctly configured
-  standard user cannot read your profile; setup verifies this rather than adding
-  brittle deny ACEs. Protect secrets outside your profile with separate ACLs.
+- Windows profile ACLs protect your personal profile from a standard user.
+  The launcher also applies `launch-as --restrict-access`. See the
+  [filesystem boundary](threat-model.md#filesystem-access-restrictions);
+  do not assume the workspace is the only accessible path.
 - Install agent CLIs only under `AgentSandbox`; the checker verifies the
   expected per-user locations.
 - Native Windows has no bubblewrap sandbox. Prefer or layer native sandboxing
@@ -274,9 +364,21 @@ user-owned fine-grained `Copilot Requests` permission and set a short expiry.
 Use them when the workload fits. This project instead supports native Windows
 toolchains that cannot move to Linux containers without losing their toolchain.
 
+## Regression tests
+
+Run `.\Run-Tests.ps1` from PowerShell 7. The runner reports failed suites and
+exits nonzero on failure. Pass `-ProxyExecutable` with the path to a built
+`allowproxy.exe` to include the optional proxy integration test.
+
+## Further reading
+
+- [Codex Windows sandbox notes](codex-sandbox.md)
+- [Agentic security guide](the-security-guide.md)
+- [Project decisions](todo-and-decisions.md)
+
 ## License
 
-[MIT](../LICENSE)
+[GPL-3.0-or-later](../LICENSE)
 
 ## Status
 
